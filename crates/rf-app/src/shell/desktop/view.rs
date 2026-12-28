@@ -329,6 +329,7 @@ pub struct DesktopView {
     pub(super) pointer_moved_at: Option<Instant>,
     /// One-shot timer that kicks off the fade-out after the cursor stays still (`None` when idle or spotlight is off).
     pub(super) spotlight_idle_task: Option<Task<()>>,
+    pub(super) painted_icons: super::spotlight::PaintedIcons,
     pub(super) renaming: Option<Renaming>,
     /// A new folder / file (or a rename the shell menu asked for) whose rename box opens as soon as the model shows the item; given up
     /// after a few seconds.
@@ -515,6 +516,7 @@ impl DesktopView {
             pointer: None,
             pointer_moved_at: None,
             spotlight_idle_task: None,
+            painted_icons: Default::default(),
             renaming: None,
             want_rename: None,
             reselect: None,
@@ -1308,7 +1310,9 @@ impl DesktopView {
         let opacity = if frame.spotlight && !selected {
             let center = super::spotlight::icon_center(x, y, w, h);
             let s = super::spotlight::alpha(self.pointer, center, super::spotlight::INNER_RADIUS, super::spotlight::OUTER_RADIUS, super::spotlight::MIN_ALPHA);
-            super::spotlight::compose_opacity(base_opacity, s * frame.spotlight_idle)
+            let opacity = s * frame.spotlight_idle;
+            self.painted_icons.record(center, opacity);
+            super::spotlight::compose_opacity(base_opacity, opacity)
         } else {
             base_opacity
         };
@@ -1504,7 +1508,7 @@ impl Render for DesktopView {
                     let elapsed_ms = at.elapsed().as_secs_f32() * 1000.0;
                     let delay_ms = super::spotlight::IDLE_HIDE_MS as f32;
                     let fade = super::spotlight::idle_fade(elapsed_ms, delay_ms, super::spotlight::IDLE_FADE_MS);
-                    if elapsed_ms >= delay_ms && fade > 0.0 {
+                    if elapsed_ms >= delay_ms && fade > 0.0 && self.painted_icons.visible() {
                         window.request_animation_frame();
                     } else if fade <= 0.0 {
                         self.pointer = None;
@@ -1563,6 +1567,7 @@ impl Render for DesktopView {
         // (what shows behind a rounded corner: black, as a screen's own corner would be)
         let behind = (!live_wallpaper && radius > 0.0).then(|| div().absolute().left(px(0.)).top(px(0.)).w(px(sw)).h(px(sh)).bg(gpui::black()));
 
+        self.painted_icons.clear();
         let mut tiles: Vec<AnyElement> = Vec::new();
         let mut front = None;
         let mut ghosts: Vec<AnyElement> = Vec::new();

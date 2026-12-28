@@ -56,6 +56,41 @@ pub(super) fn alpha(pointer: Option<(f32, f32)>, center: (f32, f32), inner_radiu
     (min_a + (1.0 - min_a) * fade).clamp(0.0, 1.0)
 }
 
+/// Compare against the last painted frame so a move during the idle fade restores the icons.
+#[derive(Default)]
+pub(super) struct PaintedIcons {
+    icons: Vec<((f32, f32), f32)>,
+    visible: bool,
+}
+
+impl PaintedIcons {
+    pub(super) fn clear(&mut self) {
+        self.icons.clear();
+        self.visible = false;
+    }
+
+    pub(super) fn record(&mut self, center: (f32, f32), opacity: f32) {
+        self.icons.push((center, opacity));
+        self.visible |= opacity > MIN_ALPHA;
+    }
+
+    pub(super) fn visible(&self) -> bool {
+        self.visible
+    }
+
+    pub(super) fn changes_at(&self, pos: (f32, f32)) -> bool {
+        self.icons.iter().any(|&(center, painted)| {
+            let dx = pos.0 - center.0;
+            let dy = pos.1 - center.1;
+            if dx * dx + dy * dy >= OUTER_RADIUS * OUTER_RADIUS {
+                painted != MIN_ALPHA
+            } else {
+                alpha(Some(pos), center, INNER_RADIUS, OUTER_RADIUS, MIN_ALPHA) != painted
+            }
+        })
+    }
+}
+
 /// Returns the fade multiplier (`1.0` while active, smoothly easing to `0.0` during fade-out).
 pub(super) fn idle_fade(elapsed_ms: f32, delay_ms: f32, fade_ms: f32) -> f32 {
     if elapsed_ms <= delay_ms {
@@ -89,6 +124,28 @@ pub(super) fn compose_opacity(base: f32, spotlight: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_repaint_when_pointer_motion_changes_an_icon() {
+        let mut frame = PaintedIcons::default();
+        frame.record((100.0, 100.0), 0.0);
+        frame.record((100.0, 400.0), 0.0);
+        assert!(!frame.visible());
+        assert!((400..1400).all(|x| !frame.changes_at((x as f32, 100.0))));
+        assert!(frame.changes_at((100.0, 400.0)));
+        frame.clear();
+        frame.record((100.0, 100.0), 1.0);
+        assert!(frame.visible());
+        assert!(!frame.changes_at((120.0, 100.0)));
+        assert!(frame.changes_at((250.0, 100.0)));
+        assert!(frame.changes_at((500.0, 100.0)));
+        frame.clear();
+        frame.record((100.0, 100.0), 0.5);
+        assert!(frame.changes_at((120.0, 100.0)));
+        frame.clear();
+        assert!(!frame.visible());
+        assert!(!frame.changes_at((100.0, 100.0)));
+    }
 
     #[test]
     fn smoothstep_endpoints_and_midpoint() {

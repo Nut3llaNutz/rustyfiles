@@ -231,7 +231,7 @@ impl DesktopView {
                     }
                     v.spotlight_idle_task = None;
                     let band_drag = v.band.as_ref().is_some_and(|b| super::spotlight::band_dragging(b.start, b.cur));
-                    if cx.global::<crate::settings::Settings>().desktop_spotlight
+                    if v.painted_icons.visible() && cx.global::<crate::settings::Settings>().desktop_spotlight
                         && !super::spotlight::revealed(band_drag, v.drag.is_some(), v.renaming.is_some())
                     {
                         cx.notify();
@@ -427,8 +427,14 @@ impl DesktopView {
             let band_drag = self.band.as_ref().is_some_and(|b| super::spotlight::band_dragging(b.start, b.cur));
             if moved && cx.global::<crate::settings::Settings>().desktop_spotlight && !super::spotlight::revealed(band_drag, self.drag.is_some(), self.renaming.is_some()) {
                 self.pointer_moved_at = Some(std::time::Instant::now());
-                self.reset_spotlight_idle(cx);
-                cx.notify();
+                // Moving over empty wallpaper must not redraw the full desktop at mouse polling speed.
+                let changed = self.painted_icons.changes_at(pos);
+                if changed || self.painted_icons.visible() {
+                    self.reset_spotlight_idle(cx);
+                }
+                if changed {
+                    cx.notify();
+                }
             }
             return;
         }
