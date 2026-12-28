@@ -258,6 +258,10 @@ struct Frame {
     font: f32,
     family: SharedString,
     icon_px: u32,
+    /// Whether the pointer spotlight is dimming icons on this frame.
+    spotlight: bool,
+    /// Idle fade multiplier (`1.0` while moving, easing to `0.0` after idle delay).
+    spotlight_idle: f32,
 }
 
 /// What the host of a cover window gives its view: everything the preview's own loader would have read, read once for all the
@@ -319,6 +323,12 @@ pub struct DesktopView {
     /// Where the dragged icon would land, as the one box that glides there (`None`: no such box now).
     pub(super) landing: Option<Landing>,
     pub(super) ext_hover: Option<(i32, i32)>,
+    /// Pointer position on the desktop surface in logical GPUI pixels, for the spotlight effect (`None` when outside or idle).
+    pub(super) pointer: Option<(f32, f32)>,
+    /// When the pointer last moved, used to drive the smooth idle fade-out.
+    pub(super) pointer_moved_at: Option<Instant>,
+    /// One-shot timer that kicks off the fade-out after the cursor stays still (`None` when idle or spotlight is off).
+    pub(super) spotlight_idle_task: Option<Task<()>>,
     pub(super) renaming: Option<Renaming>,
     /// A new folder / file (or a rename the shell menu asked for) whose rename box opens as soon as the model shows the item; given up
     /// after a few seconds.
@@ -502,6 +512,9 @@ impl DesktopView {
             drag_icons: Vec::new(),
             landing: None,
             ext_hover: None,
+            pointer: None,
+            pointer_moved_at: None,
+            spotlight_idle_task: None,
             renaming: None,
             want_rename: None,
             reselect: None,
@@ -1286,6 +1299,19 @@ impl DesktopView {
         let sel_bg = Hsla { a: label_shadow::SELECTION_ALPHA, ..p.accent };
         // (an item that was cut is faded until it is pasted, as in the file list and on Explorer's desktop)
         let dimmed = it.dimmed || (crate::cut_marks::any() && self.path_of(&it.id).is_some_and(|path| crate::cut_marks::is_cut(&path)));
+        let base_opacity = match look {
+            Look::Ghost => 0.6,
+            Look::Faded => 0.35,
+            Look::Normal if dimmed => 0.6,
+            Look::Normal => 1.0,
+        };
+        let opacity = if frame.spotlight && !selected {
+            let center = super::spotlight::icon_center(x, y, w, h);
+            let s = super::spotlight::alpha(self.pointer, center, super::spotlight::INNER_RADIUS, super::spotlight::OUTER_RADIUS, super::spotlight::MIN_ALPHA);
+            super::spotlight::compose_opacity(base_opacity, s * frame.spotlight_idle)
+        } else {
+            base_opacity
+        };
         let mut el = div()
             .id(("dtile", ix + if ghost { 100_000 } else { 0 }))
             .absolute()
@@ -1296,7 +1322,7 @@ impl DesktopView {
             .rounded(radius)
             .border_1()
             .border_color(transparent_black())
-            .when(dimmed || look != Look::Normal, |d| d.opacity(match look { Look::Ghost => 0.6, Look::Faded => 0.35, Look::Normal => 0.6 }))
+            .when(opacity < 1.0, |d| d.opacity(opacity))
             // (no accent bar at the left edge here: that is the file list's mark; on the desktop a selected icon has the quiet fill
             // and outline only, as on Explorer's desktop)
             .when(selected, |d| d.bg(sel_bg).border_color(p.selection_border))
@@ -1466,9 +1492,31 @@ impl Render for DesktopView {
         // cover mode: the window is the monitor less one pixel row, and the canvas is the whole monitor: shown 1:1, never scaled by that row
         self.map = if self.cover.is_some() { Mapping::full(canvas_px, window.scale_factor()) } else { Mapping::new(canvas_px, (vw, vh), window.scale_factor()) };
         let (sw, sh) = self.map.shown_size();
-        let (show_ext, thumbs, folder_thumbs, radius) = {
+        let (show_ext, thumbs, folder_thumbs, radius, spotlight_on) = {
             let settings = cx.global::<crate::settings::Settings>();
-            (settings.show_extensions, settings.show_thumbnails, settings.thumbnails_for(true), f32::from(settings.desktop_corner_radius))
+            (settings.show_extensions, settings.show_thumbnails, settings.thumbnails_for(true), f32::from(settings.desktop_corner_radius), settings.desktop_spotlight)
+        };
+        let band_drag = self.band.as_ref().is_some_and(|b| super::spotlight::band_dragging(b.start, b.cur));
+        let spotlight = spotlight_on && !super::spotlight::revealed(band_drag, self.drag.is_some(), self.renaming.is_some(), crate::fluent_menu::is_open(cx));
+        let spotlight_idle = if spotlight {
+            match (self.pointer, self.pointer_moved_at) {
+                (Some(_), Some(at)) => {
+                    let elapsed_ms = at.elapsed().as_secs_f32() * 1000.0;
+                    let delay_ms = super::spotlight::IDLE_HIDE_MS as f32;
+                    let fade = super::spotlight::idle_fade(elapsed_ms, delay_ms, super::spotlight::IDLE_FADE_MS);
+                    if elapsed_ms >= delay_ms && fade > 0.0 {
+                        window.request_animation_frame();
+                    } else if fade <= 0.0 {
+                        self.pointer = None;
+                        self.pointer_moved_at = None;
+                        self.spotlight_idle_task = None;
+                    }
+                    fade
+                }
+                _ => 0.0,
+            }
+        } else {
+            1.0
         };
         self.sync_snow(cx);
         let live_wallpaper = self.cover.is_some() && self.live_active;
@@ -1490,7 +1538,7 @@ impl Render for DesktopView {
                 let family = cx.global::<crate::settings::InterfaceFont>().0.clone();
                 let drop_y = label_shadow::drop_offset(b.label_shadow, self.map.window_scale);
                 let work = b.specs.get(b.canvas).map_or(Rect::from_size(0, 0, canvas_px.w, canvas_px.h), |s| s.work);
-                Some(Frame { p, tl, work, show_ext, thumbs, folder_thumbs, drop_y, font: self.map.len(tl.font as f32), family, icon_px: self.map.picture_px(tl.icon) })
+                Some(Frame { p, tl, work, show_ext, thumbs, folder_thumbs, drop_y, font: self.map.len(tl.font as f32), family, icon_px: self.map.picture_px(tl.icon), spotlight, spotlight_idle })
             }
             _ => None,
         };
@@ -1663,6 +1711,15 @@ impl Render for DesktopView {
             .overflow_hidden();
         let area = if live_wallpaper { area } else { area.bg(p.card_bg) };
         let area = area
+            .on_hover(cx.listener(|this, on: &bool, _, cx| {
+                if !*on {
+                    this.spotlight_idle_task = None;
+                    this.pointer_moved_at = None;
+                    if this.pointer.take().is_some() && cx.global::<crate::settings::Settings>().desktop_spotlight {
+                        cx.notify();
+                    }
+                }
+            }))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, cx| this.on_background_down(ev, window, cx)))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, _: &MouseDownEvent, window, cx| this.on_background_right(window, cx)))
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| this.on_wheel(ev, cx)))

@@ -210,6 +210,42 @@ impl DesktopView {
         }
     }
 
+    /// Ensures one timer is pending to start the smooth fade-out once the pointer stops moving.
+    /// Avoids cancelling and respawning a task on every mouse event (125–1000 Hz): when it fires,
+    /// if the pointer moved more recently, it simply sleeps for the remaining delay.
+    fn reset_spotlight_idle(&mut self, cx: &mut Context<Self>) {
+        if self.spotlight_idle_task.is_some() {
+            return;
+        }
+        let delay = std::time::Duration::from_millis(super::spotlight::IDLE_HIDE_MS);
+        self.spotlight_idle_task = Some(cx.spawn(async move |this, cx| {
+            let mut wait = delay;
+            loop {
+                cx.background_executor().timer(wait).await;
+                let next = this.update(cx, |v, cx| {
+                    if let Some(at) = v.pointer_moved_at {
+                        let elapsed = at.elapsed();
+                        if elapsed < delay {
+                            return Some(delay - elapsed);
+                        }
+                    }
+                    v.spotlight_idle_task = None;
+                    let band_drag = v.band.as_ref().is_some_and(|b| super::spotlight::band_dragging(b.start, b.cur));
+                    if cx.global::<crate::settings::Settings>().desktop_spotlight
+                        && !super::spotlight::revealed(band_drag, v.drag.is_some(), v.renaming.is_some(), crate::fluent_menu::is_open(cx))
+                    {
+                        cx.notify();
+                    }
+                    None
+                });
+                match next {
+                    Ok(Some(remaining)) => wait = remaining,
+                    _ => break,
+                }
+            }
+        }));
+    }
+
     pub(super) fn on_tile_down(&mut self, id: &ItemId, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         // (what the slow second click needs to know, read before this press changes it)
@@ -373,12 +409,21 @@ impl DesktopView {
         cx.notify();
     }
 
-    /// The window-level mouse move: the rubber band grows, a press becomes a drag, a drag follows the pointer.
+    /// The window-level mouse move: tracks the pointer for the spotlight, grows the rubber band, turns a press into a drag, and moves a drag.
     pub(super) fn on_pointer_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let pt = self.map.to_canvas(f32::from(ev.position.x), f32::from(ev.position.y));
+        let pos = (f32::from(ev.position.x), f32::from(ev.position.y));
+        let moved = self.pointer != Some(pos);
+        self.pointer = Some(pos);
+        let pt = self.map.to_canvas(pos.0, pos.1);
         let left = ev.pressed_button == Some(MouseButton::Left);
         if !left {
             self.cancel_pointer(cx);
+            let band_drag = self.band.as_ref().is_some_and(|b| super::spotlight::band_dragging(b.start, b.cur));
+            if moved && cx.global::<crate::settings::Settings>().desktop_spotlight && !super::spotlight::revealed(band_drag, self.drag.is_some(), self.renaming.is_some(), crate::fluent_menu::is_open(cx)) {
+                self.pointer_moved_at = Some(std::time::Instant::now());
+                self.reset_spotlight_idle(cx);
+                cx.notify();
+            }
             return;
         }
         if self.band.is_some() {

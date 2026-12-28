@@ -4535,6 +4535,9 @@ pub const EN: &[(&str, &str)] = &[
     // A portable copy is not made the default file manager (issue 6401)
     ("Bu taşınabilir bir kopya: klasörü taşınır ya da silinirse Windows klasörleri açamaz.", "This is a portable copy: if its folder is moved or deleted, Windows can no longer open folders."),
     ("Bağlanmamış", "Not mounted"),
+    // Desktop icon pointer spotlight (Settings -> Desktop)
+    ("Reveal desktop icons near the pointer", "Reveal desktop icons near the pointer"),
+    ("Dims desktop icons away from the pointer and reveals them as it moves over the desktop.", "Dims desktop icons away from the pointer and reveals them as it moves over the desktop."),
 ];
 
 

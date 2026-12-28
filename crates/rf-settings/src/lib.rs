@@ -2789,6 +2789,9 @@ pub struct Settings {
     pub desktop_live_wallpaper: bool,
     /// Hide desktop badges without changing the folder view preference.
     pub desktop_hide_arrows: bool,
+    /// Dims desktop icons away from the pointer and reveals them inside a soft radius around it.
+    /// Off by default so existing users see no change until they turn it on.
+    pub desktop_spotlight: bool,
     /// `desktop_live_wallpaper` was turned on by itself once, because Wallpaper Engine or Lively was seen running (`shell::cover`), or
     /// that was looked at and the user had it on already. Never again after that: turned off later, it is the user's choice.
     pub live_wallpaper_offered: bool,
@@ -3545,6 +3548,7 @@ impl Default for Settings {
             desktop_corner_radius: 0,
             desktop_live_wallpaper: false,
             desktop_hide_arrows: false,
+            desktop_spotlight: false,
             live_wallpaper_offered: false,
             live_wallpaper_notice_due: false,
             desktop_copy_windows: false,

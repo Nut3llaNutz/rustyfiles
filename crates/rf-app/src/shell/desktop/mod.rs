@@ -46,6 +46,7 @@ pub mod rename_check;
 pub mod select;
 pub mod shared;
 pub mod source;
+mod spotlight;
 pub mod tile;
 pub mod typeahead;
 pub mod wall;
