@@ -323,7 +323,7 @@ pub struct DesktopView {
     /// Where the dragged icon would land, as the one box that glides there (`None`: no such box now).
     pub(super) landing: Option<Landing>,
     pub(super) ext_hover: Option<(i32, i32)>,
-    /// Pointer position on the desktop surface in logical GPUI pixels, for the spotlight effect (`None` when outside or idle).
+    /// Last desktop pointer position in logical GPUI pixels, kept until the idle fade finishes.
     pub(super) pointer: Option<(f32, f32)>,
     /// When the pointer last moved, used to drive the smooth idle fade-out.
     pub(super) pointer_moved_at: Option<Instant>,
@@ -1694,21 +1694,8 @@ impl Render for DesktopView {
         let events = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
-                // Expanding a label can change the canvas hover target without leaving the desktop.
-                if spotlight_on {
-                    let t = this.clone();
-                    window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
-                        if phase == DispatchPhase::Capture {
-                            t.update(cx, |v, cx| {
-                                v.spotlight_idle_task = None;
-                                v.pointer_moved_at = None;
-                                if v.pointer.take().is_some() && v.painted_icons.visible() {
-                                    cx.notify();
-                                }
-                            });
-                        }
-                    });
-                }
+                // Keep the last desktop position when the pointer enters another window.
+                // The existing idle timer fades those icons and clears the position.
                 let t = this.clone();
                 window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
