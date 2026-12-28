@@ -232,7 +232,7 @@ impl DesktopView {
                     v.spotlight_idle_task = None;
                     let band_drag = v.band.as_ref().is_some_and(|b| super::spotlight::band_dragging(b.start, b.cur));
                     if cx.global::<crate::settings::Settings>().desktop_spotlight
-                        && !super::spotlight::revealed(band_drag, v.drag.is_some(), v.renaming.is_some(), crate::fluent_menu::is_open(cx))
+                        && !super::spotlight::revealed(band_drag, v.drag.is_some(), v.renaming.is_some())
                     {
                         cx.notify();
                     }
@@ -248,6 +248,12 @@ impl DesktopView {
 
     pub(super) fn on_tile_down(&mut self, id: &ItemId, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        // A stationary click is activity too, even when the label expands under the pointer.
+        if cx.global::<crate::settings::Settings>().desktop_spotlight {
+            self.pointer = Some((f32::from(ev.position.x), f32::from(ev.position.y)));
+            self.pointer_moved_at = Some(std::time::Instant::now());
+            self.reset_spotlight_idle(cx);
+        }
         // (what the slow second click needs to know, read before this press changes it)
         let on_label = std::mem::take(&mut self.label_hit);
         let slow = SlowClick {
@@ -419,7 +425,7 @@ impl DesktopView {
         if !left {
             self.cancel_pointer(cx);
             let band_drag = self.band.as_ref().is_some_and(|b| super::spotlight::band_dragging(b.start, b.cur));
-            if moved && cx.global::<crate::settings::Settings>().desktop_spotlight && !super::spotlight::revealed(band_drag, self.drag.is_some(), self.renaming.is_some(), crate::fluent_menu::is_open(cx)) {
+            if moved && cx.global::<crate::settings::Settings>().desktop_spotlight && !super::spotlight::revealed(band_drag, self.drag.is_some(), self.renaming.is_some()) {
                 self.pointer_moved_at = Some(std::time::Instant::now());
                 self.reset_spotlight_idle(cx);
                 cx.notify();

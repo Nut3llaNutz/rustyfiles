@@ -76,10 +76,9 @@ pub(super) fn band_dragging(start: (i32, i32), cur: (i32, i32)) -> bool {
     (cur.0 - start.0).abs() + (cur.1 - start.1).abs() > BAND_REVEAL_THRESHOLD
 }
 
-/// Temporarily keeps all icons revealed during marquee selection, dragging, renaming, or while
-/// the desktop context menu is open so interactions never lose track of icons.
-pub(super) fn revealed(band: bool, drag: bool, renaming: bool, menu_open: bool) -> bool {
-    band || drag || renaming || menu_open
+/// A context menu leaves the spotlight alone. Only direct manipulation needs every icon visible.
+pub(super) fn revealed(band: bool, drag: bool, renaming: bool) -> bool {
+    band || drag || renaming
 }
 
 /// Multiplies a tile's existing opacity (cut/drag/auto-hide) with the spotlight multiplier.
@@ -147,11 +146,10 @@ mod tests {
 
     #[test]
     fn revealed_and_compose_opacity() {
-        assert!(!revealed(false, false, false, false));
-        assert!(revealed(true, false, false, false));
-        assert!(revealed(false, true, false, false));
-        assert!(revealed(false, false, true, false));
-        assert!(revealed(false, false, false, true));
+        assert!(!revealed(false, false, false));
+        assert!(revealed(true, false, false));
+        assert!(revealed(false, true, false));
+        assert!(revealed(false, false, true));
 
         assert!((compose_opacity(0.6, 0.5) - 0.3).abs() < 1e-6);
         assert_eq!(compose_opacity(0.5, 0.0), 0.0);

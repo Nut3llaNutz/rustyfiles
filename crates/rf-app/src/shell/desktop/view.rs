@@ -1497,7 +1497,7 @@ impl Render for DesktopView {
             (settings.show_extensions, settings.show_thumbnails, settings.thumbnails_for(true), f32::from(settings.desktop_corner_radius), settings.desktop_spotlight)
         };
         let band_drag = self.band.as_ref().is_some_and(|b| super::spotlight::band_dragging(b.start, b.cur));
-        let spotlight = spotlight_on && !super::spotlight::revealed(band_drag, self.drag.is_some(), self.renaming.is_some(), crate::fluent_menu::is_open(cx));
+        let spotlight = spotlight_on && !super::spotlight::revealed(band_drag, self.drag.is_some(), self.renaming.is_some());
         let spotlight_idle = if spotlight {
             match (self.pointer, self.pointer_moved_at) {
                 (Some(_), Some(at)) => {
@@ -1676,6 +1676,21 @@ impl Render for DesktopView {
         let events = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
+                // Expanding a label can change the canvas hover target without leaving the desktop.
+                if spotlight_on {
+                    let t = this.clone();
+                    window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Capture {
+                            t.update(cx, |v, cx| {
+                                v.spotlight_idle_task = None;
+                                v.pointer_moved_at = None;
+                                if v.pointer.take().is_some() {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    });
+                }
                 let t = this.clone();
                 window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
@@ -1711,15 +1726,6 @@ impl Render for DesktopView {
             .overflow_hidden();
         let area = if live_wallpaper { area } else { area.bg(p.card_bg) };
         let area = area
-            .on_hover(cx.listener(|this, on: &bool, _, cx| {
-                if !*on {
-                    this.spotlight_idle_task = None;
-                    this.pointer_moved_at = None;
-                    if this.pointer.take().is_some() && cx.global::<crate::settings::Settings>().desktop_spotlight {
-                        cx.notify();
-                    }
-                }
-            }))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, cx| this.on_background_down(ev, window, cx)))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, _: &MouseDownEvent, window, cx| this.on_background_right(window, cx)))
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| this.on_wheel(ev, cx)))
