@@ -3,20 +3,19 @@
 //! All coordinates and radii are in logical GPUI pixels so the spotlight stays centred on the
 //! pointer and keeps the same visual size across monitors and display scale factors.
 
-/// Distance from the pointer (in logical pixels) within which icons stay fully revealed.
-pub(super) const INNER_RADIUS: f32 = 90.0;
+/// Use the same falloff for drawing and for deciding when a mouse move needs a frame.
+#[derive(Clone, Copy)]
+struct Light {
+    radius: f32,
+    floor: f32,
+}
 
-/// Distance from the pointer (in logical pixels) beyond which icons fade to [`MIN_ALPHA`].
-pub(super) const OUTER_RADIUS: f32 = 220.0;
-
-/// Opacity of icons beyond [`OUTER_RADIUS`] (0.0 hides them completely outside the spotlight).
-pub(super) const MIN_ALPHA: f32 = 0.0;
-
-/// How long the pointer may stay still before spotlight starts fading icons out.
-pub(super) const IDLE_HIDE_MS: u64 = 1500;
-
-/// Duration of the smooth fade-out after [`IDLE_HIDE_MS`] elapses.
-pub(super) const IDLE_FADE_MS: f32 = 450.0;
+impl Light {
+    fn opacity(self, pointer: Option<(f32, f32)>, center: (f32, f32), fade: f32) -> f32 {
+        let strength = alpha(pointer, center, self.radius * (90.0 / 220.0), self.radius, 0.0);
+        self.floor + (1.0 - self.floor) * strength * fade
+    }
+}
 
 /// Minimum rubber-band movement (in canvas pixels) before it counts as a marquee drag
 /// and temporarily reveals all icons. Prevents a plain click or hold from flashing them.
@@ -45,14 +44,15 @@ pub(super) fn alpha(pointer: Option<(f32, f32)>, center: (f32, f32), inner_radiu
     };
     let dx = px - center.0;
     let dy = py - center.1;
-    let dist = (dx * dx + dy * dy).sqrt();
-    if dist <= inner_radius {
-        return 1.0;
-    }
-    if dist >= outer_radius {
+    // Only icons in the soft edge need the actual distance.
+    let squared = dx * dx + dy * dy;
+    if squared >= outer_radius * outer_radius {
         return min_a;
     }
-    let fade = 1.0 - smoothstep(inner_radius, outer_radius, dist);
+    if squared <= inner_radius * inner_radius {
+        return 1.0;
+    }
+    let fade = 1.0 - smoothstep(inner_radius, outer_radius, squared.sqrt());
     (min_a + (1.0 - min_a) * fade).clamp(0.0, 1.0)
 }
 
@@ -60,32 +60,51 @@ pub(super) fn alpha(pointer: Option<(f32, f32)>, center: (f32, f32), inner_radiu
 #[derive(Default)]
 pub(super) struct PaintedIcons {
     icons: Vec<((f32, f32), f32)>,
-    visible: bool,
+    probe: Option<usize>,
+    light: Option<Light>,
 }
 
 impl PaintedIcons {
-    pub(super) fn clear(&mut self) {
+    pub(super) fn begin(&mut self, radius: u16, opacity: u16) {
+        self.light = Some(Light { radius: f32::from(radius.clamp(60, 600)), floor: f32::from(opacity.min(100)) / 100.0 });
         self.icons.clear();
-        self.visible = false;
+        self.probe = None;
     }
 
-    pub(super) fn record(&mut self, center: (f32, f32), opacity: f32) {
+    pub(super) fn paint(&mut self, center: (f32, f32), pointer: Option<(f32, f32)>, fade: f32) -> f32 {
+        let Some(light) = self.light else { return 1.0 };
+        let opacity = light.opacity(pointer, center, fade);
         self.icons.push((center, opacity));
-        self.visible |= opacity > MIN_ALPHA;
+        if opacity > light.floor && (opacity < 1.0 || self.probe.is_none()) {
+            self.probe = Some(self.icons.len() - 1);
+        }
+        opacity
     }
 
     pub(super) fn visible(&self) -> bool {
-        self.visible
+        self.probe.is_some()
     }
 
     pub(super) fn changes_at(&self, pos: (f32, f32)) -> bool {
+        let Some(light) = self.light else { return false };
+        if light.floor == 1.0 {
+            return false;
+        }
+        // Test a fading icon first. A tiny move usually changes it, so most frames
+        // need no scan of the other icons. Still check them if its opacity stayed put.
+        if let Some(i) = self.probe {
+            let (center, painted) = self.icons[i];
+            if light.opacity(Some(pos), center, 1.0) != painted {
+                return true;
+            }
+        }
         self.icons.iter().any(|&(center, painted)| {
             let dx = pos.0 - center.0;
             let dy = pos.1 - center.1;
-            if dx * dx + dy * dy >= OUTER_RADIUS * OUTER_RADIUS {
-                painted != MIN_ALPHA
+            if dx * dx + dy * dy >= light.radius * light.radius {
+                painted != light.floor
             } else {
-                alpha(Some(pos), center, INNER_RADIUS, OUTER_RADIUS, MIN_ALPHA) != painted
+                light.opacity(Some(pos), center, 1.0) != painted
             }
         })
     }
@@ -128,23 +147,52 @@ mod tests {
     #[test]
     fn only_repaint_when_pointer_motion_changes_an_icon() {
         let mut frame = PaintedIcons::default();
-        frame.record((100.0, 100.0), 0.0);
-        frame.record((100.0, 400.0), 0.0);
+        frame.begin(220, 0);
+        frame.paint((100.0, 100.0), Some((100.0, 100.0)), 0.0);
+        frame.paint((100.0, 400.0), None, 0.0);
         assert!(!frame.visible());
         assert!((400..1400).all(|x| !frame.changes_at((x as f32, 100.0))));
         assert!(frame.changes_at((100.0, 400.0)));
-        frame.clear();
-        frame.record((100.0, 100.0), 1.0);
+        frame.begin(220, 0);
+        frame.paint((100.0, 100.0), Some((100.0, 100.0)), 1.0);
         assert!(frame.visible());
         assert!(!frame.changes_at((120.0, 100.0)));
         assert!(frame.changes_at((250.0, 100.0)));
         assert!(frame.changes_at((500.0, 100.0)));
-        frame.clear();
-        frame.record((100.0, 100.0), 0.5);
+        frame.begin(220, 0);
+        frame.paint((100.0, 100.0), Some((100.0, 100.0)), 0.5);
         assert!(frame.changes_at((120.0, 100.0)));
-        frame.clear();
+        frame.begin(220, 0);
         assert!(!frame.visible());
         assert!(!frame.changes_at((100.0, 100.0)));
+    }
+
+    #[test]
+    fn an_unchanged_edge_icon_does_not_hide_changes_elsewhere() {
+        let mut frame = PaintedIcons::default();
+        frame.begin(220, 0);
+        frame.paint((0.0, 300.0), Some((0.0, -150.0)), 1.0);
+        frame.paint((0.0, 0.0), Some((0.0, -150.0)), 1.0);
+        assert!(!frame.changes_at((0.0, -150.0)));
+        assert!(frame.changes_at((0.0, 150.0)));
+        frame.begin(220, 0);
+        assert!(!frame.visible());
+        assert!(!frame.changes_at((0.0, 150.0)));
+    }
+
+    #[test]
+    fn custom_radius_and_idle_opacity_agree_with_repaint_decisions() {
+        let mut frame = PaintedIcons::default();
+        let center = (0.0, 0.0);
+        frame.begin(400, 30);
+        assert_eq!(frame.paint(center, None, 0.0), 0.3);
+        assert!(!frame.visible());
+        assert!(!frame.changes_at((401.0, 0.0)));
+        assert!(frame.changes_at((300.0, 0.0)));
+        assert!((frame.paint(center, Some(center), 0.5) - 0.65).abs() < 0.001);
+        frame.begin(60, 100);
+        assert_eq!(frame.paint(center, None, 0.0), 1.0);
+        assert!(!frame.changes_at(center));
     }
 
     #[test]

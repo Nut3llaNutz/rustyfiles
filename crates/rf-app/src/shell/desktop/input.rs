@@ -213,13 +213,14 @@ impl DesktopView {
     /// Ensures one timer is pending to start the smooth fade-out once the pointer stops moving.
     /// Avoids cancelling and respawning a task on every mouse event (125–1000 Hz): when it fires,
     /// if the pointer moved more recently, it simply sleeps for the remaining delay.
-    fn reset_spotlight_idle(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn reset_spotlight_idle(&mut self, cx: &mut Context<Self>) {
         if self.spotlight_idle_task.is_some() {
             return;
         }
-        let delay = std::time::Duration::from_millis(super::spotlight::IDLE_HIDE_MS);
+        let ms = cx.global::<crate::settings::Settings>().desktop_spotlight_delay_ms.clamp(100, 5000);
+        let delay = std::time::Duration::from_millis(u64::from(ms));
+        let mut wait = self.pointer_moved_at.map_or(delay, |at| delay.saturating_sub(at.elapsed()));
         self.spotlight_idle_task = Some(cx.spawn(async move |this, cx| {
-            let mut wait = delay;
             loop {
                 cx.background_executor().timer(wait).await;
                 let next = this.update(cx, |v, cx| {
@@ -427,13 +428,25 @@ impl DesktopView {
             let band_drag = self.band.as_ref().is_some_and(|b| super::spotlight::band_dragging(b.start, b.cur));
             if moved && cx.global::<crate::settings::Settings>().desktop_spotlight && !super::spotlight::revealed(band_drag, self.drag.is_some(), self.renaming.is_some()) {
                 self.pointer_moved_at = Some(std::time::Instant::now());
-                // Moving over empty wallpaper must not redraw the full desktop at mouse polling speed.
-                let changed = self.painted_icons.changes_at(pos);
-                if changed || self.painted_icons.visible() {
-                    self.reset_spotlight_idle(cx);
-                }
-                if changed {
-                    cx.notify();
+                // A fast mouse can send several positions before the display draws once.
+                // Keep the newest position and schedule at most one Spotlight update.
+                if !self.spotlight_frame_pending {
+                    let changed = self.painted_icons.changes_at(pos);
+                    if changed || self.painted_icons.visible() {
+                        self.reset_spotlight_idle(cx);
+                    }
+                    if changed {
+                        self.spotlight_frame_pending = true;
+                        let this = cx.weak_entity();
+                        window.on_next_frame(move |_, cx| {
+                            let _ = this.update(cx, |v, cx| {
+                                v.spotlight_frame_pending = false;
+                                if v.pointer.is_some_and(|pos| v.painted_icons.changes_at(pos)) {
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    }
                 }
             }
             return;

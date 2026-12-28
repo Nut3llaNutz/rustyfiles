@@ -2792,6 +2792,10 @@ pub struct Settings {
     /// Dims desktop icons away from the pointer and reveals them inside a soft radius around it.
     /// Off by default so existing users see no change until they turn it on.
     pub desktop_spotlight: bool,
+    pub desktop_spotlight_radius: u16,
+    pub desktop_spotlight_delay_ms: u16,
+    pub desktop_spotlight_fade_ms: u16,
+    pub desktop_spotlight_opacity: u16,
     /// `desktop_live_wallpaper` was turned on by itself once, because Wallpaper Engine or Lively was seen running (`shell::cover`), or
     /// that was looked at and the user had it on already. Never again after that: turned off later, it is the user's choice.
     pub live_wallpaper_offered: bool,
@@ -3549,6 +3553,10 @@ impl Default for Settings {
             desktop_live_wallpaper: false,
             desktop_hide_arrows: false,
             desktop_spotlight: false,
+            desktop_spotlight_radius: 220,
+            desktop_spotlight_delay_ms: 1500,
+            desktop_spotlight_fade_ms: 450,
+            desktop_spotlight_opacity: 0,
             live_wallpaper_offered: false,
             live_wallpaper_notice_due: false,
             desktop_copy_windows: false,

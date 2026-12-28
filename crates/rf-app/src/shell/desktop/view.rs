@@ -329,6 +329,7 @@ pub struct DesktopView {
     pub(super) pointer_moved_at: Option<Instant>,
     /// One-shot timer that kicks off the fade-out after the cursor stays still (`None` when idle or spotlight is off).
     pub(super) spotlight_idle_task: Option<Task<()>>,
+    pub(super) spotlight_frame_pending: bool,
     pub(super) painted_icons: super::spotlight::PaintedIcons,
     pub(super) renaming: Option<Renaming>,
     /// A new folder / file (or a rename the shell menu asked for) whose rename box opens as soon as the model shows the item; given up
@@ -516,6 +517,7 @@ impl DesktopView {
             pointer: None,
             pointer_moved_at: None,
             spotlight_idle_task: None,
+            spotlight_frame_pending: false,
             painted_icons: Default::default(),
             renaming: None,
             want_rename: None,
@@ -819,7 +821,11 @@ impl DesktopView {
         if changed {
             self.reread_system_icons();
         }
-        // (the wallpaper's corner radius is read when the desktop is drawn)
+        // A new idle delay must also apply to a pointer that is already at rest.
+        self.spotlight_idle_task = None;
+        if self.pointer_moved_at.is_some() && cx.global::<crate::settings::Settings>().desktop_spotlight {
+            self.reset_spotlight_idle(cx);
+        }
         cx.notify();
     }
 
@@ -1222,6 +1228,66 @@ impl DesktopView {
         let (icon_x, icon_y) = (tl.icon_at().0, bounds.icon_y);
         let icon_l = frame.icon_px as f32 / self.map.window_scale;
 
+        let id = it.id.clone();
+        let radius = px(self.map.len(6.0 * self.scale_percent() as f32 / 100.0).max(3.0));
+        let sel_bg = Hsla { a: label_shadow::SELECTION_ALPHA, ..p.accent };
+        // (an item that was cut is faded until it is pasted, as in the file list and on Explorer's desktop)
+        let dimmed = it.dimmed || (crate::cut_marks::any() && self.path_of(&it.id).is_some_and(|path| crate::cut_marks::is_cut(&path)));
+        let base_opacity = match look {
+            Look::Ghost => 0.6,
+            Look::Faded => 0.35,
+            Look::Normal if dimmed => 0.6,
+            Look::Normal => 1.0,
+        };
+        let opacity = if frame.spotlight && !selected {
+            let center = super::spotlight::icon_center(x, y, w, h);
+            let opacity = self.painted_icons.paint(center, self.pointer, frame.spotlight_idle);
+            super::spotlight::compose_opacity(base_opacity, opacity)
+        } else {
+            base_opacity
+        };
+        let mut el = div()
+            .id(("dtile", ix + if ghost { 100_000 } else { 0 }))
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(w))
+            .h(px(h))
+            .rounded(radius)
+            .border_1()
+            .border_color(transparent_black())
+            .when(opacity < 1.0, |d| d.opacity(opacity))
+            // (no accent bar at the left edge here: that is the file list's mark; on the desktop a selected icon has the quiet fill
+            // and outline only, as on Explorer's desktop)
+            .when(selected, |d| d.bg(sel_bg).border_color(p.selection_border))
+            .when(drop_target, |d| d.bg(Hsla { a: 0.45, ..p.accent }).border_color(p.accent))
+            .when(!selected && !ghost && !drop_target, |d| d.hover(|s| s.bg(white(0.10))));
+        if !ghost {
+            let accepts = self.accepts_of_item(it);
+            let takes = self.takes_files(it, accepts);
+            let (id1, id2) = (id.clone(), id.clone());
+            el = el
+                .when(nlines > label::NORMAL_LINES, |d| d.block_mouse_except_scroll())
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.on_tile_down(&id1, ev, window, cx)))
+                .on_mouse_down(MouseButton::Right, cx.listener(move |this, _: &MouseDownEvent, window, cx| this.on_tile_right(&id2, window, cx)));
+            // (a folder that would refuse the files is not lit as a target: the drop falls through to the desktop's own decision, which
+            // says why)
+            if takes {
+                let (acc, id3) = (p.accent, id.clone());
+                el = el
+                    .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(Hsla { a: 0.45, ..acc }).border_color(acc))
+                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| this.on_external_drop_on_tile(&id3, paths, window, cx)));
+            } else if nlines > label::NORMAL_LINES {
+                // The extended label hides the tile under it and the canvas's own drop handler.
+                el = el.on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.on_external_drop_background(paths, window, cx)));
+            }
+        }
+
+        // Keep hit testing and drops live. Warm the image cache on first layout, but skip
+        // building the picture, badge and label shadows for fully hidden icons on later frames.
+        if opacity == 0.0 && previous.is_some() {
+            return el.into_any_element();
+        }
         let image = self.icon_for(it, frame, cx);
         if let (true, Some(im)) = (ghost, &image) {
             self.drag_icons.push((im.clone(), (bounds.rect.left + icon_x as i32, bounds.rect.top + icon_y as i32), frame.icon_px));
@@ -1296,65 +1362,10 @@ impl DesktopView {
                 .child(Icon::new(L::ArrowUpRight).size(px(side * 0.78)).text_color(hsla(0.58, 0.85, 0.40, 1.0)))
                 .into_any_element()
         });
-        let id = it.id.clone();
-        let radius = px(self.map.len(6.0 * self.scale_percent() as f32 / 100.0).max(3.0));
-        let sel_bg = Hsla { a: label_shadow::SELECTION_ALPHA, ..p.accent };
-        // (an item that was cut is faded until it is pasted, as in the file list and on Explorer's desktop)
-        let dimmed = it.dimmed || (crate::cut_marks::any() && self.path_of(&it.id).is_some_and(|path| crate::cut_marks::is_cut(&path)));
-        let base_opacity = match look {
-            Look::Ghost => 0.6,
-            Look::Faded => 0.35,
-            Look::Normal if dimmed => 0.6,
-            Look::Normal => 1.0,
-        };
-        let opacity = if frame.spotlight && !selected {
-            let center = super::spotlight::icon_center(x, y, w, h);
-            let s = super::spotlight::alpha(self.pointer, center, super::spotlight::INNER_RADIUS, super::spotlight::OUTER_RADIUS, super::spotlight::MIN_ALPHA);
-            let opacity = s * frame.spotlight_idle;
-            self.painted_icons.record(center, opacity);
-            super::spotlight::compose_opacity(base_opacity, opacity)
-        } else {
-            base_opacity
-        };
-        let mut el = div()
-            .id(("dtile", ix + if ghost { 100_000 } else { 0 }))
-            .absolute()
-            .left(px(x))
-            .top(px(y))
-            .w(px(w))
-            .h(px(h))
-            .rounded(radius)
-            .border_1()
-            .border_color(transparent_black())
-            .when(opacity < 1.0, |d| d.opacity(opacity))
-            // (no accent bar at the left edge here: that is the file list's mark; on the desktop a selected icon has the quiet fill
-            // and outline only, as on Explorer's desktop)
-            .when(selected, |d| d.bg(sel_bg).border_color(p.selection_border))
-            .when(drop_target, |d| d.bg(Hsla { a: 0.45, ..p.accent }).border_color(p.accent))
-            .when(!selected && !ghost && !drop_target, |d| d.hover(|s| s.bg(white(0.10))))
+        el = el
             .child(div().absolute().left(px(self.map.len(icon_x as f32))).top(px(self.map.len(icon_y as f32))).size(px(icon_l)).flex().items_center().justify_center().child(visual))
             .children(badge)
             .child(label);
-        if !ghost {
-            let accepts = self.accepts_of_item(it);
-            let takes = self.takes_files(it, accepts);
-            let (id1, id2) = (id.clone(), id.clone());
-            el = el
-                .when(nlines > label::NORMAL_LINES, |d| d.block_mouse_except_scroll())
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.on_tile_down(&id1, ev, window, cx)))
-                .on_mouse_down(MouseButton::Right, cx.listener(move |this, _: &MouseDownEvent, window, cx| this.on_tile_right(&id2, window, cx)));
-            // (a folder that would refuse the files is not lit as a target: the drop falls through to the desktop's own decision, which
-            // says why)
-            if takes {
-                let (acc, id3) = (p.accent, id.clone());
-                el = el
-                    .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(Hsla { a: 0.45, ..acc }).border_color(acc))
-                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| this.on_external_drop_on_tile(&id3, paths, window, cx)));
-            } else if nlines > label::NORMAL_LINES {
-                // The extended label hides the tile under it and the canvas's own drop handler.
-                el = el.on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.on_external_drop_background(paths, window, cx)));
-            }
-        }
         el.into_any_element()
     }
 
@@ -1506,8 +1517,9 @@ impl Render for DesktopView {
             match (self.pointer, self.pointer_moved_at) {
                 (Some(_), Some(at)) => {
                     let elapsed_ms = at.elapsed().as_secs_f32() * 1000.0;
-                    let delay_ms = super::spotlight::IDLE_HIDE_MS as f32;
-                    let fade = super::spotlight::idle_fade(elapsed_ms, delay_ms, super::spotlight::IDLE_FADE_MS);
+                    let settings = cx.global::<crate::settings::Settings>();
+                    let delay_ms = f32::from(settings.desktop_spotlight_delay_ms.clamp(100, 5000));
+                    let fade = super::spotlight::idle_fade(elapsed_ms, delay_ms, f32::from(settings.desktop_spotlight_fade_ms.min(2000)));
                     if elapsed_ms >= delay_ms && fade > 0.0 && self.painted_icons.visible() {
                         window.request_animation_frame();
                     } else if fade <= 0.0 {
@@ -1567,7 +1579,8 @@ impl Render for DesktopView {
         // (what shows behind a rounded corner: black, as a screen's own corner would be)
         let behind = (!live_wallpaper && radius > 0.0).then(|| div().absolute().left(px(0.)).top(px(0.)).w(px(sw)).h(px(sh)).bg(gpui::black()));
 
-        self.painted_icons.clear();
+        let settings = cx.global::<crate::settings::Settings>();
+        self.painted_icons.begin(settings.desktop_spotlight_radius, settings.desktop_spotlight_opacity);
         let mut tiles: Vec<AnyElement> = Vec::new();
         let mut front = None;
         let mut ghosts: Vec<AnyElement> = Vec::new();
@@ -1689,7 +1702,7 @@ impl Render for DesktopView {
                             t.update(cx, |v, cx| {
                                 v.spotlight_idle_task = None;
                                 v.pointer_moved_at = None;
-                                if v.pointer.take().is_some() {
+                                if v.pointer.take().is_some() && v.painted_icons.visible() {
                                     cx.notify();
                                 }
                             });

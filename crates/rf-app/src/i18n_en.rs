@@ -4536,8 +4536,16 @@ pub const EN: &[(&str, &str)] = &[
     ("Bu taşınabilir bir kopya: klasörü taşınır ya da silinirse Windows klasörleri açamaz.", "This is a portable copy: if its folder is moved or deleted, Windows can no longer open folders."),
     ("Bağlanmamış", "Not mounted"),
     // Desktop icon pointer spotlight (Settings -> Desktop)
-    ("Reveal desktop icons near the pointer", "Reveal desktop icons near the pointer"),
-    ("Dims desktop icons away from the pointer and reveals them as it moves over the desktop.", "Dims desktop icons away from the pointer and reveals them as it moves over the desktop."),
+    ("İmlecin yakınındaki masaüstü simgelerini göster", "Reveal desktop icons near the pointer"),
+    ("Işık yarıçapı", "Spotlight radius"),
+    ("İmlecin çevresinde simgelerin göründüğü alanı ayarlayın.", "Set how far the light reaches around the pointer."),
+    ("Bekleme süresi", "Spotlight idle delay"),
+    ("İmleç durduktan sonra simgeler solmadan önce ne kadar bekleneceğini ayarlayın.", "Choose how long to wait after the pointer stops before icons fade."),
+    ("Solma süresi", "Spotlight fade duration"),
+    ("Simgelerin ne kadar sürede solacağını ayarlayın. Anında solması için 0 seçin.", "Set how long icons take to fade. Choose 0 for an instant change."),
+    ("En düşük simge opaklığı", "Minimum icon opacity"),
+    ("Işığın dışında ve imleç durduğunda simgelerin ne kadar görünür kalacağını ayarlayın.", "Set how visible icons stay outside the light and after the fade."),
+    ("İmleçten uzaktaki simgeleri soluklaştırır ve imleç yaklaştığında görünür hale getirir.", "Dims desktop icons away from the pointer and reveals them as it moves over the desktop."),
 ];
 
 
