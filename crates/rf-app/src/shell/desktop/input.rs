@@ -441,7 +441,7 @@ impl DesktopView {
                         window.on_next_frame(move |_, cx| {
                             let _ = this.update(cx, |v, cx| {
                                 v.spotlight_frame_pending = false;
-                                if v.pointer.is_some_and(|pos| v.painted_icons.changes_at(pos)) {
+                                if let Some(pos) = v.pointer && v.painted_icons.changes_at(pos) && !v.move_layer(pos) {
                                     cx.notify();
                                 }
                             });

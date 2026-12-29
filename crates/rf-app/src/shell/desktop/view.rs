@@ -211,6 +211,30 @@ impl PictureShadows {
 struct LabelLayout {
     hit: Rect,
     area: Option<Area>,
+    hidden: Option<Entity<HiddenTile>>,
+}
+
+// A fully faded shortcut still receives clicks and drops. Keep its listeners while the
+// spotlight moves elsewhere. GPUI checks the bounds before replaying a cached view.
+struct HiddenTile {
+    desktop: WeakEntity<DesktopView>,
+    id: ItemId,
+    takes_files: bool,
+}
+
+impl Render for HiddenTile {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div().id("hidden-shortcut").size_full()
+            .on_mouse_down(MouseButton::Left, cx.listener(|tile, ev, window, cx| {
+                let _ = tile.desktop.update(cx, |desktop, cx| desktop.on_tile_down(&tile.id, ev, window, cx));
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(|tile, _: &MouseDownEvent, window, cx| {
+                let _ = tile.desktop.update(cx, |desktop, cx| desktop.on_tile_right(&tile.id, window, cx));
+            }))
+            .when(self.takes_files, |tile| tile.on_drop(cx.listener(|tile, paths: &ExternalPaths, window, cx| {
+                let _ = tile.desktop.update(cx, |desktop, cx| desktop.on_external_drop_on_tile(&tile.id, paths, window, cx));
+            })))
+    }
 }
 
 #[derive(Clone)]
@@ -331,6 +355,9 @@ pub struct DesktopView {
     pub(super) spotlight_idle_task: Option<Task<()>>,
     pub(super) spotlight_frame_pending: bool,
     pub(super) painted_icons: super::spotlight::PaintedIcons,
+    layer: Option<rf_win::desktop::spotlight::Layer>,
+    layer_failed: bool,
+    layer_ready: bool,
     pub(super) renaming: Option<Renaming>,
     /// A new folder / file (or a rename the shell menu asked for) whose rename box opens as soon as the model shows the item; given up
     /// after a few seconds.
@@ -519,6 +546,9 @@ impl DesktopView {
             spotlight_idle_task: None,
             spotlight_frame_pending: false,
             painted_icons: Default::default(),
+            layer: None,
+            layer_failed: false,
+            layer_ready: false,
             renaming: None,
             want_rename: None,
             reselect: None,
@@ -1197,6 +1227,18 @@ impl DesktopView {
         }
     }
 
+    pub(super) fn move_layer(&mut self, pos: (f32, f32)) -> bool {
+        if !self.layer_ready { return false; }
+        let Some(layer) = self.layer.as_mut() else { return false };
+        if self.painted_icons.update_layer(pos, |i, value| layer.set(i, value).is_ok()) && layer.commit().is_ok() {
+            log::trace!("Spotlight opacity update");
+            return true;
+        }
+        self.layer = None;
+        self.layer_failed = true;
+        false
+    }
+
     /// One tile. `shift`: canvas pixels to move it by (a dragged ghost).
     #[allow(clippy::too_many_arguments)]
     fn tile(&mut self, ix: usize, it: &DesktopItem, cell: Rect, shift: (i32, i32), look: Look, drop_target: bool, frame: &Frame, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1222,7 +1264,7 @@ impl DesktopView {
             let text = Rect::from_size(left, top, width, tl.line_h * nlines as u32);
             Area { canvas: self.map.canvas, text, font: tl.font }
         });
-        let previous = self.label_layout.insert(it.id.clone(), LabelLayout { hit: bounds.hit, area });
+        let previous = self.label_layout.insert(it.id.clone(), LabelLayout { hit: bounds.hit, area, hidden: None });
         let r = bounds.rect.offset(shift.0, shift.1);
         let (x, y, w, h) = self.map.rect(r);
         let (icon_x, icon_y) = (tl.icon_at().0, bounds.icon_y);
@@ -1239,13 +1281,61 @@ impl DesktopView {
             Look::Normal if dimmed => 0.6,
             Look::Normal => 1.0,
         };
-        let opacity = if frame.spotlight && !selected {
-            let center = super::spotlight::icon_center(x, y, w, h);
-            let opacity = self.painted_icons.paint(center, self.pointer, frame.spotlight_idle);
+        let mut opacity = if frame.spotlight && !selected {
+            let tile = super::spotlight::Tile { x, y, w, h };
+            let opacity = self.painted_icons.paint(tile, self.pointer, frame.spotlight_idle);
             super::spotlight::compose_opacity(base_opacity, opacity)
         } else {
             base_opacity
         };
+        if self.layer_ready && !selected {
+            if let (Some(image), Some(label)) = (self.icon_for(it, frame, cx), &lines) {
+                let scale = window.scale_factor();
+                let physical = |value: f32| (value * scale).round() as i32;
+                let size = image.size(0);
+                let pad = physical((label.width - w).max(0.0) * 0.5) + 2;
+                let picture = rf_win::desktop::spotlight::Picture {
+                    id: image.id.0,
+                    width: (physical(w) + 2 * pad).max(1) as u32,
+                    height: physical(h).max(1) as u32,
+                    icon: (pad + physical(self.map.len(icon_x as f32)), physical(self.map.len(icon_y as f32)), frame.icon_px),
+                    label_y: physical(self.map.len(bounds.label_y as f32)),
+                    line_height: physical(self.map.len(tl.line_h as f32)),
+                    font: physical(frame.font),
+                    family: frame.family.to_string(),
+                    lines: label.lines.iter().map(|line| line.to_string()).collect(),
+                    arrow: names::arrow(&it.name, it.is_virtual(), it.is_dir,
+                        cx.global::<crate::settings::Settings>().desktop_hide_arrows || crate::settings::shortcut_arrows_hidden()),
+                };
+                let position = (physical(x) - pad, physical(y));
+                let result = self.layer.as_mut().unwrap().place(position, picture, (size.width.0 as u32, size.height.0 as u32),
+                    image.as_bytes(0).unwrap_or_default(), base_opacity, opacity / base_opacity);
+                if let Err(e) = result {
+                    log::warn!("Spotlight upload failed: {e}");
+                    self.layer_failed = true;
+                    self.layer_ready = false;
+                    self.layer = None;
+                    cx.notify();
+                } else {
+                    opacity = 0.0;
+                }
+            } else {
+                // The image cache will notify us when this icon arrives. Until then the
+                // painted icon list and the composition visual list have different indices.
+                self.layer_ready = false;
+            }
+        }
+        if frame.spotlight && opacity == 0.0 && !selected && !ghost && !drop_target && nlines <= label::NORMAL_LINES
+            && let Some(last) = &previous
+        {
+            let takes_files = self.takes_files(it, self.accepts_of_item(it));
+            let cached = last.hidden.as_ref().filter(|tile| tile.read(cx).takes_files == takes_files).cloned().unwrap_or_else(|| {
+                let desktop = cx.weak_entity();
+                cx.new(|_| HiddenTile { desktop, id: id.clone(), takes_files })
+            });
+            self.label_layout.get_mut(&it.id).unwrap().hidden = Some(cached.clone());
+            return cached.cached(StyleRefinement::default().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h))).into_any_element();
+        }
         let mut el = div()
             .id(("dtile", ix + if ghost { 100_000 } else { 0 }))
             .absolute()
@@ -1535,7 +1625,31 @@ impl Render for DesktopView {
             1.0
         };
         self.sync_snow(cx);
-        let live_wallpaper = self.cover.is_some() && self.live_active;
+        let preview_layer = self.cover.is_none() && super::native_spotlight() && spotlight_on && !self.layer_failed;
+        let live_wallpaper = (self.cover.is_some() && self.live_active) || preview_layer;
+        self.layer_ready = false;
+        if live_wallpaper && spotlight && !self.layer_failed {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if self.layer.is_none() && let Ok(RawWindowHandle::Win32(handle)) = HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+                match rf_win::desktop::spotlight::Layer::new(handle.hwnd.get()) {
+                    Ok(layer) => {
+                        log::info!("Spotlight composition layer created");
+                        self.layer = Some(layer);
+                    }
+                    Err(e) => {
+                        log::warn!("Spotlight composition unavailable: {e}");
+                        self.layer_failed = true;
+                        cx.notify();
+                    }
+                }
+            }
+            if let Some(layer) = &mut self.layer {
+                layer.begin();
+                self.layer_ready = true;
+            }
+        } else {
+            self.layer = None;
+        }
         if live_wallpaper {
             self.drop_wallpaper(cx);
         } else {
@@ -1647,6 +1761,12 @@ impl Render for DesktopView {
             None => self.landing = None,
         }
 
+        if let Some(layer) = &mut self.layer && let Err(e) = layer.commit() {
+            log::warn!("Spotlight commit failed: {e}");
+            self.layer = None;
+            self.layer_failed = true;
+            cx.notify();
+        }
         self.refresh_hits();
         self.tell_window_where_the_icons_are();
 
