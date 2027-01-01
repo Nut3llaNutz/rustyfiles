@@ -70,7 +70,7 @@ impl SpotlightSlider {
     }
 
     fn control(self, p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
-        use crate::settings_view::{SliderSpec, hg_focus, slider_dragged, slider_for};
+        use crate::settings_view::{SliderSpec, hg_focus, slider_dragged, slider_with_default};
         use std::rc::Rc;
         let spec = SliderSpec {
             id: self.id,
@@ -86,7 +86,7 @@ impl SpotlightSlider {
             release: Some(Rc::new(|cx| crate::settings::update(cx, |_| {}))),
         };
         let value = (self.get)(s).clamp(self.min, self.max);
-        let slider = slider_for(spec, p, self.position(s), hg_focus(cx, self.id), slider_dragged(cx, self.id));
+        let slider = slider_with_default(spec, None, p, self.position(s), hg_focus(cx, self.id), slider_dragged(cx, self.id));
         div().flex().items_center().gap_3().child(slider)
             .child(div().w(px(68.)).flex_shrink_0().text_right().text_sm().text_color(p.text_secondary)
                 .child(format!("{value}{}", self.unit)))

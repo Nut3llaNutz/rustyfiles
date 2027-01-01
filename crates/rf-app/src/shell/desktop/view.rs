@@ -30,8 +30,11 @@ use rf_core::entry::{Entry, EntryKind};
 
 use super::args::PreviewArgs;
 use super::drop::{self, Accepts, DropAction, Over, Where};use super::geometry::Mapping;
+use super::glass_icon::{self, Behind};
+use super::glass_inside;
 use super::label;
-use super::label_shadow::{self, Area, LightGrid, Shadow, Strength};
+use super::label_halo;
+use super::label_shadow::{self, Area, LightGrid, Shadow};
 use super::names;
 use super::select::{Placed, Selection, rect_of};
 use super::shared::{Peers, SharedStore};
@@ -71,6 +74,22 @@ pub(super) struct Band {
     pub can_toggle_desktop: bool,
     /// Set once the pointer has dragged out a marquee so dragging back to the start does not trigger a click.
     pub moved: bool,
+}
+
+impl Band {
+    /// Moves the box's end to `pt`. Returns `false` when it is already on that canvas point, so repeated mouse messages at the same
+    /// pixel skip selection work and a desktop redraw (issue 4488).
+    pub(super) fn move_to(&mut self, pt: (i32, i32)) -> bool {
+        if self.cur == pt {
+            return false;
+        }
+        self.cur = pt;
+        let r = rect_of(self.start, self.cur);
+        if r.width() >= 3 || r.height() >= 3 {
+            self.moved = true;
+        }
+        true
+    }
 }
 
 /// The rubber band after the button comes up: the rectangle it had, fading out instead of vanishing at once. The look follows
@@ -195,7 +214,10 @@ pub(super) struct Renaming {
 }
 
 struct WallImage {
-    image: Arc<RenderImage>,
+    /// `None` when the background is only a colour: drawn with `bg(rgb_of(...))`, no bitmap made or uploaded (issue 4488).
+    image: Option<Arc<RenderImage>>,
+    /// The colour of that background. Kept here so that a new wallpaper shows at once with its label shadows, not its colour first.
+    background: Rgb,
     size: Size,
     shadows: Option<PictureShadows>,
 }
@@ -223,6 +245,60 @@ impl PictureShadows {
         picture.pending.push(area);
         last
     }
+}
+
+/// The names are a little heavier than the program's other texts: white letters over a picture look thinner than on a plain ground.
+const LABEL_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
+
+/// Where a glass folder (`glass_icon`) stands: everything its picture depends on.
+#[derive(Clone, PartialEq)]
+struct GlassPlace {
+    /// The wallpaper it bends: its picture, or its colour. Neither: a live wallpaper.
+    wall: Option<ImageId>,
+    colour: Option<Rgb>,
+    at: (i32, i32),
+    side: u32,
+    /// Which reading of the folder its papers are from (`GlassInside::reading`).
+    inside: u64,
+}
+
+/// What a glass folder was found to hold. The last finding stays in use while the folder is read again.
+struct GlassInside {
+    asked: InsideOf,
+    since: std::time::Instant,
+    /// Counts up with every finding; 0 = none yet.
+    reading: u64,
+    /// `None`: a shortcut that leads to no plain folder.
+    papers: Option<Arc<Vec<glass_icon::Paper>>>,
+    seen: u64,
+}
+
+/// What a reading of a folder stands on: when one of these changes it is read again.
+#[derive(Clone, PartialEq)]
+struct InsideOf {
+    path: std::path::PathBuf,
+    /// A shortcut, not the folder itself.
+    link: bool,
+    modified_ms: i64,
+    count: usize,
+    side: u32,
+    refreshed: u32,
+}
+
+/// How long a folder waits for its papers before it is drawn without them.
+const GLASS_PATIENCE: std::time::Duration = std::time::Duration::from_millis(700);
+
+/// A folder's glass picture. The one of the last place stays up until the one of the new place is made.
+struct GlassIcon {
+    have: Option<Arc<RenderImage>>,
+    asked: GlassPlace,
+    seen: u64,
+}
+
+/// A name's shadow picture (`label_halo`); none while it is being made. `seen`: the last frame that drew it.
+struct Halo {
+    image: Option<Arc<RenderImage>>,
+    seen: u64,
 }
 
 struct LabelLayout {
@@ -265,14 +341,15 @@ struct Wrapped {
 struct WrapKey {
     name: String,
     width: u32,
+    one_line: u32,
     font: u32,
     family: SharedString,
     limit: usize,
 }
 
 impl WrapKey {
-    fn new(name: &str, width: f32, font: f32, family: &SharedString, limit: usize) -> Self {
-        Self { name: name.to_string(), width: (width * 4.0) as u32, font: (font * 4.0) as u32, family: family.clone(), limit }
+    fn new(name: &str, width: f32, one_line_w: f32, font: f32, family: &SharedString, limit: usize) -> Self {
+        Self { name: name.to_string(), width: (width * 4.0) as u32, one_line: (one_line_w * 4.0) as u32, font: (font * 4.0) as u32, family: family.clone(), limit }
     }
 }
 
@@ -300,10 +377,10 @@ struct Frame {
     font: f32,
     family: SharedString,
     icon_px: u32,
-    /// Whether the pointer spotlight is dimming icons on this frame.
     spotlight: bool,
-    /// Idle fade multiplier (`1.0` while moving, easing to `0.0` after idle delay).
     spotlight_idle: f32,
+    /// The names without the extra room (`crowded_names`).
+    crowded: BTreeSet<ItemId>,
 }
 
 /// What the host of a cover window gives its view: everything the preview's own loader would have read, read once for all the
@@ -317,6 +394,8 @@ pub struct Hosted {
     pub note: Option<String>,
     pub wallpaper: Option<Wallpaper>,
     pub virtual_names: Vec<(VirtualKind, String)>,
+    /// Shared thumbnail/icon cache across all cover monitors so each extra monitor does not spawn its own `ThumbPool`.
+    pub images: Entity<crate::image_cache::ImageCache>,
 }
 
 pub struct DesktopView {
@@ -410,6 +489,14 @@ pub struct DesktopView {
     icon_opacity: f32,
     // misc
     wrap: HashMap<WrapKey, Wrapped>,
+    halos: HashMap<label_halo::Key, Halo>,
+    halos_wanted: Vec<label_halo::Key>,
+    /// The folders of glass (`hyperglass_icons`), and the ones this frame was the first to ask for.
+    glass: HashMap<ItemId, GlassIcon>,
+    glass_wanted: Vec<(ItemId, GlassPlace)>,
+    glass_inside: HashMap<ItemId, GlassInside>,
+    inside_wanted: Vec<(ItemId, InsideOf)>,
+    halo_frame: u64,
     /// Painted last and tested first, without changing the grid order used for keyboard navigation.
     pub(super) expanded: Option<ItemId>,
     /// The click area follows the line count. The next wallpaper can arrive with the shadows already in place.
@@ -457,8 +544,8 @@ impl DesktopView {
     }
 
     /// What both kinds of view start with: the picture cache, the link to the Status Center, and the channel the worker threads report on.
-    fn start(cx: &mut Context<Self>) -> (Entity<ImageCache>, mpsc::UnboundedSender<Msg>) {
-        let images = cx.new(ImageCache::new_foreground);
+    fn start(shared_images: Option<Entity<ImageCache>>, cx: &mut Context<Self>) -> (Entity<ImageCache>, mpsc::UnboundedSender<Msg>) {
+        let images = shared_images.unwrap_or_else(|| cx.new(ImageCache::new_foreground));
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         // the file operations the desktop starts report to the Status Center, whose button and flyout belong to main windows: this
         // view shows the running one and the failures in its own strip
@@ -478,7 +565,7 @@ impl DesktopView {
     }
 
     pub fn new(args: PreviewArgs, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (images, tx) = Self::start(cx);
+        let (images, tx) = Self::start(None, cx);
 
         // everything that can block (listing the folders, asking the shell where the Desktop is, reading the wallpaper, asking for the
         // localised names) happens on this thread; the shell's own questions go through `sta::call`
@@ -516,7 +603,7 @@ impl DesktopView {
     /// The view of one monitor's desktop in cover mode. Nothing is loaded here: the host read the folders, the layout file and the
     /// wallpaper once for all the monitors and hands them over; `window` is told by [`DesktopView::set_window`] once it exists.
     pub fn hosted(h: Hosted, cx: &mut Context<Self>) -> Self {
-        let (images, tx) = Self::start(cx);
+        let (images, tx) = Self::start(Some(h.images), cx);
         let mut v = Self::blank(images, tx, h.store, h.peers.clone(), Some(0), "wallcache", cx);
         v.load_note = h.note;
         v.backend = Some(h.backend);
@@ -592,6 +679,13 @@ impl DesktopView {
             live_active: false,
             icon_opacity: 1.0,
             wrap: HashMap::new(),
+            halos: HashMap::new(),
+            halos_wanted: Vec::new(),
+            glass: HashMap::new(),
+            glass_wanted: Vec::new(),
+            glass_inside: HashMap::new(),
+            inside_wanted: Vec::new(),
+            halo_frame: 0,
             expanded: None,
             label_layout: HashMap::new(),
             touched: false,
@@ -721,7 +815,7 @@ impl DesktopView {
     pub fn monitors_changed(&mut self, infos: Vec<rf_win::desktop::monitors::MonitorInfo>, key: &str, cx: &mut Context<Self>) {
         let Some(b) = self.backend.clone() else { return };
         let Some(canvas) = infos.iter().position(|m| m.device_key == key) else { return };
-        let next = b.with_monitors(infos, canvas);
+        let next = b.with_monitors(infos, canvas, &self.store.get());
         let old_spec = b.specs.get(b.canvas);
         let new_spec = next.specs.get(next.canvas);
         let own_geometry_changed = match (old_spec, new_spec) {
@@ -1012,8 +1106,10 @@ impl DesktopView {
         }
         self.wall_asked = None;
         self.wall_gen = self.wall_gen.wrapping_add(1);
-        if let Some(old) = self.wall.take() {
-            cx.defer(move |cx| cx.drop_image(old.image, None));
+        if let Some(old) = self.wall.take()
+            && let Some(image) = old.image
+        {
+            cx.defer(move |cx| cx.drop_image(image, None));
         }
     }
 
@@ -1071,13 +1167,19 @@ impl DesktopView {
                     if primary
                         && rendered.note.is_none()
                         && rf_win::shellhost::mode::detect() == rf_win::shellhost::ShellMode::Shell
-                        && let Some(rgb) = rf_win::desktop_colour::average(&rendered.bitmap.data)
+                        && let Some(rgb) = rendered
+                            .bitmap
+                            .as_deref()
+                            .map_or(Some((rendered.background.0, rendered.background.1, rendered.background.2)), |b| rf_win::desktop_colour::average(&b.data))
                         && let Some(dir) = crate::settings::app_dir()
                         && rf_win::desktop_colour::keep(&dir, rgb)
                     {
                         log::info!("desktop: the bare desktop's colour is the wallpaper's now ({})", rf_win::desktop_colour::format(rgb));
                     }
-                    let shadows = shadow.then(|| PictureShadows::new(LightGrid::new(&rendered.bitmap), areas));
+                    let shadows = shadow.then(|| {
+                        let grid = rendered.bitmap.as_deref().map_or_else(|| LightGrid::solid(rendered.background), LightGrid::new);
+                        PictureShadows::new(grid, areas)
+                    });
                     (rendered, shadows)
                 })
                 .await;
@@ -1088,11 +1190,11 @@ impl DesktopView {
                         // (a warning: a reporter's log keeps warnings only, and this line is the whole answer to "my desktop is black")
                         log::warn!("desktop wallpaper: {note}");
                     }
-                    if let Some(image) = to_render_image(&rendered.bitmap)
-                        && let Some(old) = v.wall.replace(WallImage { image, size: want, shadows })
-                    {
-                        // the GPU atlas keeps an uploaded image until it is told to let go
-                        cx.defer(move |cx| cx.drop_image(old.image, None));
+                    let image = rendered.bitmap.as_deref().and_then(to_render_image);
+                    if let Some(old) = v.wall.replace(WallImage { image, background: rendered.background, size: want, shadows }) {
+                        // the GPU atlas keeps an uploaded image until it is told to let go; the pieces of the old picture go with it
+                        let pieces: Vec<_> = v.halos.extract_if(|k, _| k.place.is_some()).filter_map(|(_, h)| h.image).collect();
+                        cx.defer(move |cx| pieces.into_iter().chain(old.image).for_each(|i| cx.drop_image(i, None)));
                     }
                 } else if v.wall_asked.is_some()
                     && (v.wall_asked.is_some_and(|a| a != want && v.wall.as_ref().is_none_or(|w| w.size != a)) || v.wall_gen != gen_now)
@@ -1129,8 +1231,7 @@ impl DesktopView {
     // ---------- text ----------
 
     fn wrap_label(&mut self, name: &str, width: f32, one_line_w: f32, limit: usize, frame: &Frame, window: &Window) -> Wrapped {
-        // (the slack is a fixed share of the layout, so the width and the font already tell a cached wrap apart)
-        let key = WrapKey::new(name, width, frame.font, &frame.family, limit);
+        let key = WrapKey::new(name, width, one_line_w, frame.font, &frame.family, limit);
         if let Some(l) = self.wrap.get(&key) {
             return l.clone();
         }
@@ -1141,6 +1242,7 @@ impl DesktopView {
         // The label column's style has not been applied yet when we measure the name.
         let mut style_font = window.text_style().font();
         style_font.family = frame.family.clone();
+        style_font.weight = LABEL_WEIGHT;
         let measure = move |s: &str| -> f32 {
             if s.is_empty() {
                 return 0.0;
@@ -1187,37 +1289,239 @@ impl DesktopView {
 
     // ---------- drawing ----------
 
-    /// The shadow and the white letters share the same text and centring on every line.
-    fn label_line(text: &SharedString, w: f32, h: f32, frame: &Frame, strength: Strength) -> Div {
+    /// The name's shadow, once its picture is made; asks for it the first time.
+    /// `place`: where on the wallpaper it lies, for a name that stands on a piece of it.
+    fn halo(&mut self, lines: &Arc<[SharedString]>, line: (u32, u32), place: Option<(u64, (i32, i32))>, frame: &Frame) -> Option<Arc<RenderImage>> {
+        let key = label_halo::Key { lines: lines.clone(), family: frame.family.clone(), font: self.map.picture_px(frame.tl.font), line, place };
+        let now = self.halo_frame;
+        match self.halos.get_mut(&key) {
+            Some(h) => {
+                h.seen = now;
+                h.image.clone()
+            }
+            None => {
+                self.halos.insert(key.clone(), Halo { image: None, seen: now });
+                self.halos_wanted.push(key);
+                None
+            }
+        }
+    }
+
+    /// Makes the shadows this frame was the first to ask for, and lets go of the ones no name uses any more.
+    fn make_halos(&mut self, cx: &mut Context<Self>) {
+        let now = self.halo_frame;
+        self.halo_frame += 1;
+        if self.halos.len() > self.label_layout.len() * 2 + 128 {
+            let gone: Vec<_> = self.halos.extract_if(|_, h| h.seen != now).filter_map(|(_, h)| h.image).collect();
+            // the GPU atlas keeps an uploaded image until it is told to let go
+            cx.defer(move |cx| gone.into_iter().for_each(|i| cx.drop_image(i, None)));
+        }
+        if self.halos_wanted.is_empty() {
+            return;
+        }
+        let wanted = std::mem::take(&mut self.halos_wanted);
+        let grid = self.wall.as_ref().and_then(|w| w.shadows.as_ref()).map(|s| s.grid.clone());
+        cx.spawn(async move |this, cx| {
+            let made = cx.background_spawn(async move {
+                wanted.into_iter().filter_map(|k| Some((label_halo::draw(&k, grid.as_deref()).and_then(|p| to_render_image(&p))?, k))).collect::<Vec<_>>()
+            }).await;
+            let _ = this.update(cx, |v, cx| {
+                for (image, key) in made {
+                    if let Some(h) = v.halos.get_mut(&key) {
+                        h.image = Some(image);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The picture of a plain folder, or of a shortcut to one, as HyperGlass, when the setting asks for it: `None` = this item is not drawn as glass, `Some(None)` = its
+    /// glass is being made. `at`: the icon's place on the canvas.
+    fn glass_for(&mut self, it: &DesktopItem, at: (i32, i32), frame: &Frame, cx: &mut Context<Self>) -> Option<Option<Arc<RenderImage>>> {
+        let link = !it.is_dir && std::path::Path::new(&it.name).extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+        if !(it.is_dir || link) || it.is_virtual() || !cx.global::<crate::settings::Settings>().hyperglass_icons {
+            return None;
+        }
+        // (a folder with its own icon, a theme's folder picture and an icon pack are the user's choice for this very picture)
+        let dir = self.backend.as_ref()?.dir_of(it.origin)?;
+        let path = dir.join(&it.name);
+        // (a shortcut has no folder attributes of its own; the folder it leads to is looked at by `glass_inside`)
+        if !self.images.update(cx, |c, cx| c.plain_folder(&path, it.modified_ms, if link { 0 } else { it.attrs }, cx)) {
+            return None;
+        }
+        let now = self.halo_frame;
+        let count = if frame.folder_thumbs && !it.cloud_placeholder { glass_icon::Shape::papers(frame.icon_px, self.map.window_scale) } else { 0 };
+        let of = InsideOf { link, modified_ms: it.modified_ms, count, side: frame.icon_px, refreshed: rf_win::thumbs::picture_generation(&dir, &it.name), path };
+        let inside = match self.glass_inside.entry(it.id.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                self.inside_wanted.push((it.id.clone(), of.clone()));
+                e.insert(GlassInside { asked: of.clone(), since: std::time::Instant::now(), reading: 0, papers: None, seen: now })
+            }
+        };
+        inside.seen = now;
+        if inside.asked != of {
+            inside.asked = of.clone();
+            self.inside_wanted.push((it.id.clone(), of));
+        }
+        let reading = inside.reading;
+        if reading == 0 && inside.since.elapsed() < GLASS_PATIENCE {
+            return Some(None);
+        }
+        // (a shortcut is a folder only once it was found to be one)
+        if link && inside.papers.is_none() {
+            return None;
+        }
+        let live = self.cover.is_some() && self.live_active;
+        // (the wallpaper is on its way: nothing for a moment, not a yellow folder that turns to glass)
+        if !live && self.wall.is_none() {
+            return Some(None);
+        }
+        let wall = self.wall.as_ref().filter(|_| !live).map(|w| (w.image.as_ref().map(|i| i.id), w.background));
+        let on_picture = |canvas: i32| (canvas as f32 * self.map.shown).round() as i32;
+        let place = GlassPlace {
+            wall: wall.and_then(|w| w.0),
+            colour: wall.filter(|w| w.0.is_none()).map(|w| w.1),
+            at: (on_picture(at.0), on_picture(at.1)),
+            side: frame.icon_px,
+            inside: reading,
+        };
+        let icon = self.glass.entry(it.id.clone()).or_insert_with(|| GlassIcon { have: None, asked: GlassPlace { side: 0, ..place.clone() }, seen: now });
+        icon.seen = now;
+        if icon.asked != place {
+            icon.asked = place.clone();
+            self.glass_wanted.push((it.id.clone(), place));
+        }
+        Some(icon.have.clone())
+    }
+
+    /// Reads the folders this frame was the first to ask for, one after the other on one worker, and forgets the ones that are gone.
+    fn look_inside(&mut self, cx: &mut Context<Self>) {
+        let now = self.halo_frame;
+        self.glass_inside.retain(|_, g| g.seen == now);
+        if self.inside_wanted.is_empty() {
+            return;
+        }
+        let wanted = std::mem::take(&mut self.inside_wanted);
+        cx.spawn(async move |this, cx| {
+            for (id, of) in wanted {
+                let (from, link) = (of.clone(), of.link);
+                let papers = cx.background_spawn(async move { glass_inside::look(&from.path, link, from.count, from.side) }).await;
+                let here = this.update(cx, |v, cx| {
+                    if let Some(g) = v.glass_inside.get_mut(&id).filter(|g| g.asked == of) {
+                        g.reading += 1;
+                        g.papers = papers.map(Arc::new);
+                        cx.notify();
+                    }
+                });
+                if here.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(GLASS_PATIENCE).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    /// Makes the glass folders this frame was the first to ask for, and lets go of the ones no item uses any more. Called before
+    /// `make_halos`, which ends the frame both count by.
+    fn make_glass(&mut self, cx: &mut Context<Self>) {
+        let now = self.halo_frame;
+        let gone: Vec<_> = self.glass.extract_if(|_, g| g.seen != now).filter_map(|(_, g)| g.have).collect();
+        if !gone.is_empty() {
+            cx.defer(move |cx| gone.into_iter().for_each(|i| cx.drop_image(i, None)));
+        }
+        if self.glass_wanted.is_empty() {
+            return;
+        }
+        let wanted: Vec<_> = std::mem::take(&mut self.glass_wanted)
+            .into_iter()
+            .map(|(id, place)| {
+                let papers = self.glass_inside.get(&id).and_then(|g| g.papers.clone()).unwrap_or_default();
+                (id, place, papers)
+            })
+            .collect();
+        let wall = self.wall.as_ref().and_then(|w| w.image.clone());
+        let scale = self.map.window_scale;
+        cx.spawn(async move |this, cx| {
+            let made = cx
+                .background_spawn(async move {
+                    let picture = wall.as_ref().and_then(|w| Some((w.id, w.as_bytes(0)?, w.size(0))));
+                    let mut shape: Option<(u32, glass_icon::Shape)> = None;
+                    let mut made = Vec::with_capacity(wanted.len());
+                    for (id, place, papers) in wanted {
+                        // (all the icons of a desktop have one size)
+                        if shape.as_ref().is_none_or(|(side, _)| *side != place.side) {
+                            shape = Some((place.side, glass_icon::Shape::new(place.side, scale)));
+                        }
+                        let Some((_, shape)) = &shape else { continue };
+                        let behind = match (picture.filter(|p| Some(p.0) == place.wall), place.colour) {
+                            (Some((_, data, size)), _) => Behind::Picture { data, width: size.width.0 as u32, height: size.height.0 as u32, at: place.at },
+                            (None, Some(colour)) => Behind::Colour(colour),
+                            (None, None) => Behind::Unseen,
+                        };
+                        if let Some(image) = to_render_image(&glass_icon::draw(shape, behind, &papers)) {
+                            made.push((id, place, image));
+                        }
+                    }
+                    made
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                let mut old = Vec::new();
+                for (id, place, image) in made {
+                    match v.glass.get_mut(&id) {
+                        // (moved again, or gone, while it was being made)
+                        Some(g) if g.asked == place => old.extend(g.have.replace(image)),
+                        _ => {}
+                    }
+                }
+                cx.defer(move |cx| old.into_iter().for_each(|i| cx.drop_image(i, None)));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The names that keep to their own cell in this frame, because the extra room of a one-line name would run into a neighbour's.
+    fn crowded_names(&mut self, order: &[(usize, DesktopItem)], frame: &Frame, window: &Window) -> BTreeSet<ItemId> {
+        let tl = frame.tl;
+        let (text_w, one_line_w) = self.name_room(&tl);
+        let unit = self.map.unit();
+        let mut spread = Vec::with_capacity(order.len());
+        let mut ids = Vec::with_capacity(order.len());
+        for (_, it) in order {
+            let Some(cell) = self.cell_rect_of(&it.id) else { continue };
+            let name = self.shown_name(it, frame.show_ext);
+            let width = self.wrap_label(&name, text_w, one_line_w, label::NORMAL_LINES, frame, window).width / unit;
+            spread.push(label::Spread { middle: (cell.left + cell.right) as f32 / 2.0, top: cell.top as f32, width });
+            ids.push(&it.id);
+        }
+        // (the gap two names of the normal width have between them in neighbouring cells)
+        let gap = (2 * (tl.text_pad + tl.margin)) as f32;
+        let crowded = label::crowded(&spread, tl.text_w() as f32, (tl.line_h * label::NORMAL_LINES as u32) as f32, gap);
+        ids.into_iter().zip(crowded).filter(|(_, c)| *c).map(|(id, _)| id.clone()).collect()
+    }
+
+    /// The width of a line of a name, and of one that stands alone on its line. The second may run a few pixels into the tile's side
+    /// room and the cell's margin (`label::wrap_with_slack`); it is drawn centred and unwrapped, so it stands out a little on both sides.
+    fn name_room(&self, tl: &TileLayout) -> (f32, f32) {
+        let text_w = self.map.len(tl.text_w() as f32);
+        (text_w, text_w + self.map.len((4 * (tl.text_pad + tl.margin)) as f32))
+    }
+
+    /// The stand-in shadow and the white letters share the same text and centring on every line.
+    fn label_line(text: &SharedString, w: f32, h: f32, frame: &Frame, copy: Option<f32>) -> Div {
         let one = || div().absolute().w(px(w)).h(px(h)).flex().justify_center().whitespace_nowrap().text_size(px(frame.font)).line_height(px(h)).child(text.clone());
         let mut line = div().relative().w(px(w)).h(px(h));
-        if frame.drop_y.is_some() && strength.glow > 0.0 {
-            // the soft glow first, under everything: the words' own width, blurred (label_shadow::glow)
-            let (blur, spread, pad) = label_shadow::glow(frame.font);
-            let glow = gpui::BoxShadow {
-                color: black(strength.glow),
-                offset: gpui::point(px(0.), px(label_shadow::glow_drop(frame.font))),
-                blur_radius: px(blur),
-                spread_radius: px(spread),
-                inset: false,
-            };
-            line = line.child(
-                div().absolute().left(px(0.)).top(px(0.)).w(px(w)).h(px(h)).flex().justify_center().items_center().child(
-                    div()
-                        .px(px(pad))
-                        .h(px(h * 0.7))
-                        .rounded(px(h))
-                        .shadow(vec![glow])
-                        .whitespace_nowrap()
-                        .text_size(px(frame.font))
-                        .line_height(px(h * 0.7))
-                        .text_color(black(0.0))
-                        .child(text.clone()),
-                ),
-            );
-        }
-        if let Some(dy) = frame.drop_y {
-            line = line.child(one().left(px(0.)).top(px(dy)).text_color(black(strength.copy)));
+        if let (Some(dy), Some(copy)) = (frame.drop_y, copy) {
+            line = line.child(one().left(px(0.)).top(px(dy)).text_color(black(copy)));
         }
         line.child(one().left(px(0.)).top(px(0.)).text_color(white(label_shadow::TEXT_ALPHA)))
     }
@@ -1294,11 +1598,9 @@ impl DesktopView {
         let selected = self.sel.is_selected(&it.id) && !ghost;
         let renaming = self.renaming.as_ref().filter(|r| r.id == it.id).map(|r| r.input.clone());
         let name = self.shown_name(it, frame.show_ext);
-        let text_w = self.map.len(tl.text_w() as f32);
+        let (text_w, one_line_w) = self.name_room(&tl);
+        let one_line_w = if frame.crowded.contains(&it.id) { text_w } else { one_line_w };
         let limit = if self.expanded.as_ref() == Some(&it.id) { label::FOCUSED_LINES } else { label::NORMAL_LINES };
-        // a one-line name may run a few pixels into the tile's side room and the cell's margin (label::wrap_with_slack); the
-        // line is drawn centred and unwrapped, so it simply stands out a little on both sides
-        let one_line_w = text_w + self.map.len((4 * (tl.text_pad + tl.margin)) as f32);
         let lines = if renaming.is_some() { None } else { Some(self.wrap_label(&name, text_w, one_line_w, limit, frame, window)) };
         let nlines = lines.as_ref().map_or(label::NORMAL_LINES, |l| l.lines.len());
         let bounds = tl.bounds(cell, nlines, frame.work);
@@ -1334,8 +1636,19 @@ impl DesktopView {
         } else {
             base_opacity
         };
+        let load_image = |view: &mut Self, cx: &mut Context<Self>| {
+            let glass = view.glass_for(it, (bounds.rect.left + icon_x as i32, bounds.rect.top + icon_y as i32), frame, cx);
+            let waits_for_glass = matches!(glass, Some(None));
+            let image = match glass {
+                Some(image) => image,
+                None => view.icon_for(it, frame, cx),
+            };
+            (image, waits_for_glass)
+        };
+        let mut loaded = None;
         if self.layer_ready && !selected {
-            if let (Some(image), Some(label)) = (self.icon_for(it, frame, cx), &lines) {
+            loaded = Some(load_image(self, cx));
+            if let (Some(image), Some(label)) = (loaded.as_ref().and_then(|(image, _)| image.as_ref()), &lines) {
                 let scale = window.scale_factor();
                 let physical = |value: f32| (value * scale).round() as i32;
                 let size = image.size(0);
@@ -1423,7 +1736,7 @@ impl DesktopView {
             }
         }
         if opacity == 0.0 && previous.is_some() && !ghost { return el.into_any_element(); }
-        let image = self.icon_for(it, frame, cx);
+        let (image, waits_for_glass) = loaded.unwrap_or_else(|| load_image(self, cx));
         if let (true, Some(im)) = (ghost, &image) {
             // (a one-line name may stand out on both sides, as `one_line_w` lets it)
             let out = 2 * (tl.text_pad + tl.margin);
@@ -1443,6 +1756,8 @@ impl DesktopView {
         }
         let visual: AnyElement = match image {
             Some(im) => img(im).size(px(icon_l)).object_fit(ObjectFit::Contain).into_any_element(),
+            // (a moment without a picture, not a stand-in that flashes)
+            None if waits_for_glass => div().size(px(icon_l)).into_any_element(),
             None => {
                 crate::shell::timing::icon_pending(&it.name);
                 Self::fallback_icon(it, icon_l, p.dark)
@@ -1463,7 +1778,7 @@ impl DesktopView {
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .child(rf_ui::input::Textarea::rename(inp, crate::text_menu::show_at, RenameSize::caption(), Some(line), px(0.)));
+                    .child(rf_ui::input::Textarea::rename(inp, crate::text_menu::show_at, RenameSize::caption(), Some(line), px(0.)).ink(p.text));
                 deferred(box_el).with_priority(1).into_any_element()
             }
             (None, Some(l)) => {
@@ -1474,6 +1789,7 @@ impl DesktopView {
                 let strength = if selected || drop_target { shadow.selected } else { shadow.normal };
                 let mut col = div()
                     .font_family(frame.family.clone())
+                    .font_weight(LABEL_WEIGHT)
                     .absolute()
                     .left(px(self.map.len(tl.text_pad as f32)))
                     .top(px(label_top))
@@ -1483,8 +1799,37 @@ impl DesktopView {
                     .flex_col()
                     // (a press on the name, for the slow second click that renames: the tile's own handler runs after this one)
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.label_hit = true));
+                // (as wide as a one-line name may stand out on both sides, as `name_room` lets it)
+                let out = 2 * (tl.text_pad + tl.margin);
+                let line = (self.map.picture_px(tl.text_w() + 2 * out), self.map.picture_px(tl.line_h));
+                // A piece of the wallpaper fits one place, and would hide the fill of a selected icon.
+                let place = if selected || drop_target || ghost || (self.cover.is_some() && self.live_active) { None } else {
+                    self.wall.as_ref().and_then(|w| w.shadows.as_ref()).map(|s| {
+                        let room = label_halo::room(self.map.picture_px(tl.font)) as i32;
+                        let on_picture = |canvas: i32| (canvas as f32 * self.map.shown).round() as i32 - room;
+                        (s.grid.id, (on_picture(bounds.rect.left + tl.text_pad as i32 - out as i32), on_picture(bounds.rect.top + bounds.label_y as i32)))
+                    })
+                };
+                let halo = frame.drop_y.and_then(|_| self.halo(&l.lines, line, place, frame));
+                let copy = halo.is_none().then_some(strength.copy);
+                let opacity = if place.is_some() { 1.0 } else { label_halo::opacity(strength.glow) };
+                if let Some(im) = halo {
+                    let logical = |physical: u32| physical as f32 / self.map.window_scale;
+                    let room = logical(label_halo::room(self.map.picture_px(tl.font)));
+                    let size = im.size(0);
+                    col = col.child(
+                        img(im)
+                            .absolute()
+                            .left(px(-self.map.len(out as f32) - room))
+                            .top(px(-room))
+                            .w(px(logical(size.width.0 as u32)))
+                            .h(px(logical(size.height.0 as u32)))
+                            .object_fit(ObjectFit::Fill)
+                            .opacity(opacity),
+                    );
+                }
                 for line in l.lines.iter() {
-                    col = col.child(Self::label_line(line, text_w, lh, frame, strength));
+                    col = col.child(Self::label_line(line, text_w, lh, frame, copy));
                 }
                 col.into_any_element()
             }
@@ -1548,12 +1893,13 @@ impl DesktopView {
             (None, None, Some(l)) => (l.clone(), p.text_secondary),
             _ => return None,
         };
-        let (w, h) = self.map.shown_size();
+        let (w, _) = self.map.shown_size();
+        let work = self.backend.as_ref().and_then(|b| b.specs.get(b.canvas)).map(|s| s.work);
         Some(
             div()
                 .absolute()
                 .left(px(0.))
-                .top(px(h - 96.0))
+                .top(px(self.map.note_top(work)))
                 .w(px(w))
                 .flex()
                 .justify_center()
@@ -1627,8 +1973,11 @@ impl Render for DesktopView {
             cx.on_focus(&self.focus, window, |_, _, cx| cx.notify()).detach();
             cx.on_blur(&self.focus, window, |_, _, cx| cx.notify()).detach();
             cx.observe_window_activation(window, |this, window, cx| {
-                if !window.is_window_active() {
-                    this.cancel_pointer(cx);
+                if window.is_window_active() {
+                    // (the bin may have been emptied elsewhere meanwhile, as in the main window: issue 7819)
+                    crate::undo::forget_emptied(cx);
+                } else {
+                    this.on_window_deactivated(window, cx);
                 }
                 cx.notify();
             })
@@ -1722,23 +2071,23 @@ impl Render for DesktopView {
         } else {
             None
         };
-        let frame = match (self.tl, self.backend.as_ref()) {
+        let mut frame = match (self.tl, self.backend.as_ref()) {
             (Some(tl), Some(b)) => {
                 let family = cx.global::<crate::settings::InterfaceFont>().0.clone();
                 let drop_y = label_shadow::drop_offset(b.label_shadow, self.map.window_scale);
                 let work = b.specs.get(b.canvas).map_or(Rect::from_size(0, 0, canvas_px.w, canvas_px.h), |s| s.work);
-                Some(Frame { p, tl, work, show_ext, thumbs, folder_thumbs, drop_y, font: self.map.len(tl.font as f32), family, icon_px: self.map.picture_px(tl.icon), spotlight, spotlight_idle })
+                Some(Frame { p, tl, work, show_ext, thumbs, folder_thumbs, drop_y, font: self.map.len(tl.font as f32), family, icon_px: self.map.picture_px(tl.icon), crowded: BTreeSet::new(), spotlight, spotlight_idle })
             }
             _ => None,
         };
 
         // the wallpaper, or the background colour until it is there (omitted while live wallpaper apps draw behind the transparent cover)
-        let bg = self.wall_src.as_ref().map_or(Rgb(32, 32, 32), |w| w.background);
+        let bg = self.wall.as_ref().map(|w| w.background).or(self.wall_src.as_ref().map(|w| w.background)).unwrap_or(Rgb(32, 32, 32));
         // Rounded corners, when the setting asks for them, with black behind them: all four, also where two monitors meet (the
         // user's choice). The radius is in logical px, so it looks the same on every monitor's scale. The bottom pixel row is not
         // this window's (`cover::geometry`); the black under the bottom corners there is `rf_win::desktop::cornerpatch`.
-        let wallpaper: Option<AnyElement> = (!live_wallpaper).then(|| match &self.wall {
-            Some(w) => img(w.image.clone()).absolute().left(px(0.)).top(px(0.)).w(px(sw)).h(px(sh)).object_fit(ObjectFit::Fill).rounded(px(radius)).into_any_element(),
+        let wallpaper: Option<AnyElement> = (!live_wallpaper).then(|| match self.wall.as_ref().and_then(|w| w.image.as_ref()) {
+            Some(image) => img(image.clone()).absolute().left(px(0.)).top(px(0.)).w(px(sw)).h(px(sh)).object_fit(ObjectFit::Fill).rounded(px(radius)).into_any_element(),
             None => div().absolute().left(px(0.)).top(px(0.)).w(px(sw)).h(px(sh)).bg(rgb_of(bg)).rounded(px(radius)).into_any_element(),
         });
         // the season's falling snow, over the wallpaper and under the icons; the time is the view's own clock, so the
@@ -1762,13 +2111,16 @@ impl Render for DesktopView {
         // (the landing box's place for this frame: x, y, width, height in the window, and its colour)
         let mut land_at: Option<(f32, f32, f32, f32, Hsla)> = None;
         let align = self.store.get().align_to_grid;
+        let order: Vec<(usize, DesktopItem)> = self.placed.iter().filter_map(|pl| self.by_id.get(&pl.id).map(|i| (*i, self.items[*i].clone()))).collect();
+        if let Some(frame) = &mut frame {
+            frame.crowded = self.crowded_names(&order, frame, window);
+        }
         if let Some(frame) = &frame {
             let dragging: BTreeSet<ItemId> = self.drag.as_ref().map(|d| d.ids.iter().cloned().collect()).unwrap_or_default();
             // (an item is lit only when dropping on it would hand it the files; files dragged in from other programs light the tile they
             // are over through GPUI's own drag-over style, which clears itself when they leave)
             let ro = self.read_only();
             let hot: Option<ItemId> = self.drag.as_ref().and_then(|d| d.over.as_ref().filter(|o| drop::lights_up(&d.ids, o, d.files, ro)).map(|o| o.id.clone()));
-            let order: Vec<(usize, DesktopItem)> = self.placed.iter().filter_map(|pl| self.by_id.get(&pl.id).map(|i| (*i, self.items[*i].clone()))).collect();
             crate::shell::timing::frame_begin();
             self.drag_icons.clear();
             for (ix, it) in &order {
@@ -1788,6 +2140,9 @@ impl Render for DesktopView {
             }
             crate::shell::timing::frame_done(order.len());
             self.update_label_shadows(cx);
+            self.look_inside(cx);
+            self.make_glass(cx);
+            self.make_halos(cx);
             // where the grabbed icon would land, outlined, unless the pointer is over something that takes the files
             if let (Some(d), Some(g)) = (self.drag.as_ref(), self.grid.as_ref())
                 && let Some(cell) = self.cell_rect_of(&d.grabbed)
@@ -1955,7 +2310,8 @@ impl Drop for DesktopView {
 
 #[cfg(test)]
 mod label_tests {
-    use super::{Area, LightGrid, PictureShadows, Rect, Size, Shadow, Strength, WrapKey};
+    use super::super::label_shadow::Strength;
+    use super::{Area, LightGrid, PictureShadows, Rect, Size, Shadow, WrapKey};
 
     #[test]
     fn a_move_uses_the_last_shadow_until_the_new_position_has_been_measured_once() {
@@ -1988,11 +2344,12 @@ mod label_tests {
 
     #[test]
     fn only_the_same_name_width_size_family_and_line_limit_reuse_the_line_breaks() {
-        let key = |name: &str, width, size, family: &'static str| WrapKey::new(name, width, size, &family.into(), 2);
+        let key = |name: &str, width, size, family: &'static str| WrapKey::new(name, width, 79.0, size, &family.into(), 2);
         let mut cache = std::collections::HashSet::new();
         assert!(cache.insert(key("Notes.txt", 71.0, 12.0, "Segoe UI")));
         assert!(!cache.insert(key("Notes.txt", 71.0, 12.0, "Segoe UI")));
-        assert!(cache.insert(WrapKey::new("Notes.txt", 71.0, 12.0, &"Segoe UI".into(), 8)));
+        assert!(cache.insert(WrapKey::new("Notes.txt", 71.0, 79.0, 12.0, &"Segoe UI".into(), 8)));
+        assert!(cache.insert(WrapKey::new("Notes.txt", 71.0, 71.0, 12.0, &"Segoe UI".into(), 2)), "beside a long neighbour");
         assert!(cache.insert(key("Notes.txt", 71.0, 12.0, "Inal Sans")));
         assert!(cache.insert(key("Notes.txt", 71.0, 13.0, "Segoe UI")));
         assert!(cache.insert(key("Notes.txt", 70.0, 12.0, "Segoe UI")));
@@ -2002,8 +2359,35 @@ mod label_tests {
 
 #[cfg(test)]
 mod landing_tests {
-    use super::{BAND_FADE_MS, Landing, SNOW_FRAME, band_fade_left, band_radius, landing_progress, snow_next};
+    use super::{BAND_FADE_MS, Band, Landing, SNOW_FRAME, band_fade_left, band_radius, landing_progress, snow_next};
+    use std::collections::BTreeSet;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn moving_the_selection_box_to_the_same_canvas_point_does_nothing() {
+        let mut band = Band {
+            start: (10, 20),
+            cur: (10, 20),
+            base: BTreeSet::new(),
+            additive: false,
+            can_toggle_desktop: true,
+            moved: false,
+        };
+        assert!(!band.move_to((10, 20)), "the start point again needs no work");
+        assert!(!band.moved, "a move to the same point does not start a drag");
+
+        assert!(band.move_to((11, 20)), "a new point updates the box");
+        assert_eq!(band.cur, (11, 20));
+        assert!(!band.moved, "a 2 px box is not yet a drag");
+        assert!(!band.move_to((11, 20)), "repeating the current point needs no work");
+
+        assert!(band.move_to((12, 20)), "reaching 3 px marks the box as moved");
+        assert!(band.moved, "a 3 px box counts as a drag");
+        assert!(!band.move_to((12, 20)), "repeating the point after moving still does nothing");
+
+        assert!(band.move_to((10, 20)), "returning to the start still updates the box");
+        assert!(band.moved, "returning to the start keeps moved true so it is not a click");
+    }
 
     #[test]
     fn the_snow_keeps_its_pace_and_rests_after_a_slow_picture() {
